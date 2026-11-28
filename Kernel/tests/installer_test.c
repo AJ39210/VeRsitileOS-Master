@@ -10,19 +10,30 @@
 #include "installer.h"
 #include "mbr.h"
 #include "serial.h"
+#include "timer.h"
 #include "vfs.h"
 
 extern const uint8_t binary_limine_hdd_bin_data[];
 
 #define TEST_DISK_SECTORS 600000U
+#define TEST_BOOT_PARTITION_START 34816U
+#define TEST_BOOT_PARTITION_SECTORS 262144U
+#define TEST_ROOT_PARTITION_START 296960U
+#define TEST_EFI_PARTITION_START 2048U
+#define TEST_EFI_ROOT_PARTITION_START 264192U
+#define TEST_GPT_RESERVED_END_SECTORS 33U
 #define TEST_NODE_LIMIT 192
 #define TEST_NODE_DATA 16384
 #define TEST_STORED_SECTOR_LIMIT 512
 
-static const uint8_t expected_limine_bios_guid[16] = {
-    0x48, 0x61, 0x68, 0x21, 0x49, 0x64, 0x6F, 0x6E,
-    0x74, 0x4E, 0x65, 0x65, 0x64, 0x45, 0x46, 0x49
-};
+static const char test_limine_config[] =
+    "timeout: 0\n"
+    "default_entry: 1\n"
+    "\n"
+    "/VeRsitileOS\n"
+    "protocol: limine\n"
+    "path: boot():/boot/kernel.elf\n"
+    "cmdline: root=VeRsitileOS\n";
 
 typedef struct
 {
@@ -49,12 +60,25 @@ static block_device_t test_device = {
     .sector_size = BLOCK_SECTOR_SIZE,
     .writable = true
 };
-static mbr_gpt_partition_t written_partitions[3];
-static uint32_t written_partition_count;
-static uint32_t gpt_write_count;
 static uint32_t fat_format_count;
+static uint32_t fat_mount_count;
+static uint64_t expected_fat_partition_start = TEST_BOOT_PARTITION_START;
+static uint64_t fat_partition_start;
+static uint64_t expected_fat_partition_sectors =
+    TEST_BOOT_PARTITION_SECTORS;
+static uint64_t fat_partition_sectors;
 static uint32_t ext2_format_count;
+static uint64_t ext2_partition_start;
+static uint64_t ext2_partition_sectors;
+static uint64_t ext2_mount_start;
+static uint64_t ext2_mount_sectors;
 static uint32_t progress_percent;
+static uint32_t write_batch_begin_count;
+static uint32_t write_batch_end_count;
+static uint32_t gpt_partition_count;
+static mbr_gpt_partition_t gpt_partitions[2];
+static uint32_t detected_partition_count;
+static mbr_partition_t detected_partitions[2];
 static bool progress_started;
 static bool progress_failed;
 static bool progress_completed;
@@ -286,6 +310,41 @@ uint32_t block_device_count(void)
     return 1;
 }
 
+uint32_t mbr_partition_count(void)
+{
+    return detected_partition_count;
+}
+
+const mbr_partition_t *mbr_partition_get(uint32_t index)
+{
+    return index < detected_partition_count
+        ? &detected_partitions[index]
+        : NULL;
+}
+
+bool block_write_batch_begin(uint32_t index)
+{
+    if (index)
+        return false;
+    write_batch_begin_count++;
+    return true;
+}
+
+bool block_write_batch_end(uint32_t index)
+{
+    if (index)
+        return false;
+    write_batch_end_count++;
+    return true;
+}
+
+uint64_t timer_get_milliseconds(void)
+{
+    static uint64_t milliseconds;
+    milliseconds += 10;
+    return milliseconds;
+}
+
 bool block_read(uint32_t index, uint64_t lba, uint32_t count, void *buffer)
 {
     if (index || !count || !buffer ||
@@ -365,20 +424,11 @@ bool mbr_create_gpt(
     uint32_t partition_count
 )
 {
-    if (device_index || !partitions || partition_count != 3)
+    if (device_index || !partitions || partition_count != 2)
         return false;
-    memcpy(
-        written_partitions,
-        partitions,
-        sizeof(written_partitions));
-    written_partition_count = partition_count;
-    gpt_write_count++;
-    uint8_t mbr[BLOCK_SECTOR_SIZE] = {0};
-    mbr[446 + 4] = 0xEE;
-    mbr[446 + 8] = 1;
-    mbr[510] = 0x55;
-    mbr[511] = 0xAA;
-    return block_write(0, 0, 1, mbr);
+    memcpy(gpt_partitions, partitions, sizeof(gpt_partitions));
+    gpt_partition_count = partition_count;
+    return true;
 }
 
 bool fat32_format(
@@ -388,7 +438,9 @@ bool fat32_format(
     const char *label
 )
 {
-    if (device_index || !partition_lba || !partition_sectors ||
+    if (device_index ||
+        partition_lba != expected_fat_partition_start ||
+        partition_sectors != expected_fat_partition_sectors ||
         strcmp(label, "VERSITILEOS") != 0)
         return false;
     fat_format_count++;
@@ -411,6 +463,8 @@ bool ext2_format(
         strcmp(label, "VeRsitileOS") != 0)
         return false;
     ext2_format_count++;
+    ext2_partition_start = partition_lba;
+    ext2_partition_sectors = partition_sectors;
     return true;
 }
 
@@ -443,8 +497,8 @@ bool vfs_mount_ext2_partition(
 )
 {
     (void)device_index;
-    (void)partition_lba;
-    (void)partition_sectors;
+    ext2_mount_start = partition_lba;
+    ext2_mount_sectors = partition_sectors;
     return add_directory(mount_path);
 }
 
@@ -456,8 +510,9 @@ bool vfs_mount_fat32_partition(
 )
 {
     (void)device_index;
-    (void)partition_lba;
-    (void)partition_sectors;
+    fat_partition_start = partition_lba;
+    fat_partition_sectors = partition_sectors;
+    fat_mount_count++;
     return add_directory(mount_path);
 }
 
@@ -620,9 +675,18 @@ void serial_install_progress_begin(void)
     progress_percent = 0;
 }
 
-void serial_install_progress_update(uint32_t percent)
+void serial_install_progress_update(
+    uint32_t percent,
+    uint64_t estimated_seconds
+)
 {
+    (void)estimated_seconds;
     progress_percent = percent;
+}
+
+void serial_install_progress_status(const char *status)
+{
+    (void)status;
 }
 
 void serial_install_progress_error(const char *message)
@@ -639,7 +703,7 @@ void serial_install_progress_complete(void)
 static bool initialize_source_tree(void)
 {
     static const char *const directories[] = {
-        "/", "/boot", "/boot/limine", "/EFI", "/EFI/BOOT",
+        "/", "/boot", "/boot/limine",
         "/etc", "/etc/system", "/bin", "/usr", "/usr/include",
         "/tmp", "/dev", "/proc", "/sys", "/mnt"
     };
@@ -650,7 +714,6 @@ static bool initialize_source_tree(void)
     }
     return add_file("/boot/kernel.elf", "test kernel image") &&
         add_file("/boot/limine/limine-bios.sys", "bios stage file") &&
-        add_file("/EFI/BOOT/BOOTX64.EFI", "uefi boot file") &&
         add_file(
             "/etc/system/desktop",
             "Terminal based ( WM = n DE = n )\n") &&
@@ -659,7 +722,18 @@ static bool initialize_source_tree(void)
         add_file("/bin/terminal", "terminal executable") &&
         add_file("/usr/include/sample.h", "sample header") &&
         add_file("/tmp/live-temporary-file", "copy requested temp data") &&
-        add_rootfs_archive();
+        add_rootfs_archive() &&
+        add_file("/system/install/limine-bios.sys", "bios stage file") &&
+        add_file("/system/install/BOOTX64.EFI", "UEFI boot file") &&
+        add_file("/system/install/limine.conf", test_limine_config);
+}
+
+static uint32_t read_mbr_u32(const uint8_t *source)
+{
+    return (uint32_t)source[0] |
+        (uint32_t)source[1] << 8 |
+        (uint32_t)source[2] << 16 |
+        (uint32_t)source[3] << 24;
 }
 
 static bool file_equals(const char *path, const char *contents)
@@ -671,38 +745,141 @@ static bool file_equals(const char *path, const char *contents)
         memcmp(nodes[index].data, contents, length) == 0;
 }
 
-int main(void)
+static bool prepare_maintenance_target(bool efi_mode)
 {
+    static const uint8_t efi_system_guid[16] = {
+        0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
+        0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B
+    };
+    static const uint8_t linux_filesystem_guid[16] = {
+        0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47,
+        0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4
+    };
+    if (!add_directory("/mnt/vd0p1") ||
+        !add_directory("/mnt/vd0p2") ||
+        !add_directory("/mnt/vd0p2/etc") ||
+        !add_directory("/mnt/vd0p2/etc/system") ||
+        !add_directory("/mnt/vd0p2/etc/system/systemd") ||
+        !add_directory("/mnt/vd0p2/boot") ||
+        !add_directory("/mnt/vd0p2/home"))
+        return false;
+    if (!add_file(
+            "/mnt/vd0p2/etc/system/systemd/main.cfg",
+            "modules=/lib/modules/\n") ||
+        !add_file("/mnt/vd0p2/boot/kernel.elf", "old kernel") ||
+        !add_file("/mnt/vd0p2/home/keep.txt", "keep user data"))
+        return false;
+
+    detected_partition_count = 2;
+    detected_partitions[0] = (mbr_partition_t) {
+        .device_index = 0,
+        .number = 1,
+        .type = efi_mode ? 0 : 0x0C,
+        .gpt = efi_mode,
+        .start_lba = efi_mode
+            ? TEST_EFI_PARTITION_START
+            : TEST_BOOT_PARTITION_START,
+        .sector_count = TEST_BOOT_PARTITION_SECTORS
+    };
+    detected_partitions[1] = (mbr_partition_t) {
+        .device_index = 0,
+        .number = 2,
+        .type = efi_mode ? 0 : 0x83,
+        .gpt = efi_mode,
+        .start_lba = efi_mode
+            ? TEST_EFI_ROOT_PARTITION_START
+            : TEST_ROOT_PARTITION_START,
+        .sector_count = TEST_DISK_SECTORS -
+            (efi_mode
+                 ? TEST_EFI_ROOT_PARTITION_START
+                 : TEST_ROOT_PARTITION_START) -
+            (efi_mode ? TEST_GPT_RESERVED_END_SECTORS : 0)
+    };
+    if (efi_mode)
+    {
+        memcpy(
+            detected_partitions[0].type_guid,
+            efi_system_guid,
+            sizeof(efi_system_guid));
+        memcpy(
+            detected_partitions[1].type_guid,
+            linux_filesystem_guid,
+            sizeof(linux_filesystem_guid));
+    }
+    return true;
+}
+
+int main(int argc, char **argv)
+{
+    bool efi_mode = argc == 2 && strcmp(argv[1], "efi") == 0;
+    if (argc > 2 || (argc == 2 && !efi_mode))
+        return fail("unknown installer test mode");
+    if (efi_mode)
+    {
+        expected_fat_partition_start = TEST_EFI_PARTITION_START;
+        expected_fat_partition_sectors = TEST_BOOT_PARTITION_SECTORS;
+    }
+
     if (!initialize_source_tree())
         return fail("initialize installer source tree");
 
+    os_maintenance_request_t unverified_request = {
+        .root_mount_path = "/mnt/vd0p2",
+        .confirmation = "UPDATE /mnt/vd0p2",
+        .operation = OS_MAINTENANCE_UPDATE_DISK
+    };
+    if (installer_maintenance_run(&unverified_request) >= 0 ||
+        write_batch_begin_count || write_batch_end_count ||
+        stored_sector_count)
+        return fail("reject maintenance without a verified installed root");
+
     os_install_request_t request = {
         .device = "vd0",
-        .confirmation = "WRONG"
+        .confirmation = "WRONG",
+        .mode = efi_mode
+            ? OS_INSTALL_MODE_EFI
+            : OS_INSTALL_MODE_LEGACY_BIOS
     };
     if (installer_run(&request) >= 0 ||
-        gpt_write_count || fat_format_count || ext2_format_count ||
-        stored_sector_count)
+        fat_format_count || fat_mount_count || ext2_format_count ||
+        stored_sector_count || write_batch_begin_count ||
+        write_batch_end_count)
         return fail("reject unconfirmed disk destruction");
 
+    strcpy(request.confirmation, "WIPE vd0");
+    request.mode = 0;
+    if (installer_run(&request) >= 0 ||
+        fat_format_count || fat_mount_count || ext2_format_count ||
+        stored_sector_count || write_batch_begin_count ||
+        write_batch_end_count)
+        return fail("reject invalid installation mode");
+
+    request.mode = efi_mode
+        ? OS_INSTALL_MODE_EFI
+        : OS_INSTALL_MODE_LEGACY_BIOS;
     strcpy(request.confirmation, "WIPE vd0");
     if (installer_run(&request) != 0)
         return fail("complete installation");
     if (!progress_started || progress_failed || !progress_completed ||
-        progress_percent != 100)
+        progress_percent != 100 || write_batch_begin_count != 1 ||
+        write_batch_end_count != 1)
         return fail("report successful install progress");
-    if (written_partition_count != 3 ||
-        written_partitions[0].start_lba != 2048 ||
-        written_partitions[0].sector_count != 32768 ||
-        written_partitions[1].start_lba != 34816 ||
-        written_partitions[1].sector_count != 262144 ||
-        written_partitions[2].start_lba != 296960 ||
-        memcmp(
-            written_partitions[0].type_guid,
-            expected_limine_bios_guid,
-            sizeof(expected_limine_bios_guid)) != 0 ||
-        fat_format_count != 1 || ext2_format_count != 1)
-        return fail("create expected GPT and filesystem layout");
+    if (fat_format_count != 1 || fat_mount_count != 1 ||
+        fat_partition_start != expected_fat_partition_start ||
+        fat_partition_sectors != TEST_BOOT_PARTITION_SECTORS ||
+        ext2_format_count != 1 ||
+        ext2_partition_start !=
+            (efi_mode
+                 ? TEST_EFI_ROOT_PARTITION_START
+                 : TEST_ROOT_PARTITION_START) ||
+        ext2_partition_sectors != TEST_DISK_SECTORS -
+            (efi_mode
+                 ? TEST_EFI_ROOT_PARTITION_START
+                 : TEST_ROOT_PARTITION_START) -
+            (efi_mode ? TEST_GPT_RESERVED_END_SECTORS : 0) ||
+        ext2_mount_start != ext2_partition_start ||
+        ext2_mount_sectors != ext2_partition_sectors)
+        return fail("create selected boot and ext2 root partitions");
 
     if (!vfs_is_directory("/mnt/installer-root/home"))
         return fail("extract rootfs home directory");
@@ -727,41 +904,167 @@ int main(void)
     if (node_find("/mnt/installer-root/bin/install") >= 0)
         return fail("do not install live installer");
     if (!file_equals(
-            "/mnt/installer-root/boot/limine/limine-bios.sys",
-            "bios stage file"))
-        return fail("install BIOS Stage 3 on root partition");
-
+            "/mnt/installer-boot/boot/kernel.elf",
+            "test kernel image"))
+        return fail("install kernel on Limine-readable boot partition");
+    if (efi_mode)
+    {
+        if (!file_equals(
+                "/mnt/installer-boot/EFI/BOOT/BOOTX64.EFI",
+                "UEFI boot file"))
+            return fail("install Limine UEFI fallback boot file");
+        if (node_find(
+                "/mnt/installer-boot/boot/limine/limine-bios.sys") >= 0)
+            return fail("do not install BIOS boot files in EFI mode");
+    }
+    else if (!file_equals(
+                 "/mnt/installer-boot/boot/limine/limine-bios.sys",
+                 "bios stage file"))
+        return fail("install BIOS Stage 3 on FAT32 boot partition");
     if (!file_equals(
-            "/mnt/installer-efi/EFI/BOOT/BOOTX64.EFI",
-            "uefi boot file") ||
+            "/mnt/installer-boot/boot/limine/limine.conf",
+            test_limine_config))
+        return fail("install Limine config on FAT32 boot partition");
+
+    if (efi_mode)
+    {
+        static const uint8_t efi_system_guid[16] = {
+            0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
+            0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B
+        };
+        static const uint8_t linux_filesystem_guid[16] = {
+            0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47,
+            0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4
+        };
+        if (gpt_partition_count != 2 ||
+            memcmp(gpt_partitions[0].type_guid, efi_system_guid, 16) != 0 ||
+            gpt_partitions[0].start_lba != TEST_EFI_PARTITION_START ||
+            gpt_partitions[0].sector_count != TEST_BOOT_PARTITION_SECTORS ||
+            strcmp(gpt_partitions[0].name, "EFI System") != 0 ||
+            memcmp(
+                gpt_partitions[1].type_guid,
+                linux_filesystem_guid,
+                16) != 0 ||
+            gpt_partitions[1].start_lba != TEST_EFI_ROOT_PARTITION_START ||
+            gpt_partitions[1].sector_count != ext2_partition_sectors ||
+            strcmp(gpt_partitions[1].name, "VeRsitileOS") != 0 ||
+            stored_sector_count)
+            return fail("create GPT EFI and Linux root partitions");
+    }
+    else
+    {
+        uint8_t sector[BLOCK_SECTOR_SIZE];
+        if (gpt_partition_count ||
+            !block_read(0, 0, 1, sector) ||
+            sector[510] != 0x55 || sector[511] != 0xAA ||
+            sector[446] != 0x80 || sector[450] != 0x0C ||
+            read_mbr_u32(sector + 454) != TEST_BOOT_PARTITION_START ||
+            read_mbr_u32(sector + 458) != TEST_BOOT_PARTITION_SECTORS ||
+            sector[462] != 0 || sector[466] != 0x83 ||
+            read_mbr_u32(sector + 470) != TEST_ROOT_PARTITION_START ||
+            read_mbr_u32(sector + 474) !=
+                TEST_DISK_SECTORS - TEST_ROOT_PARTITION_START ||
+            sector[478 + 4] != 0)
+            return fail("write active FAT32 boot and Linux root partitions");
+        uint64_t stage_byte_offset = 0;
+        for (uint32_t i = 0; i < sizeof(stage_byte_offset); i++)
+            stage_byte_offset |= (uint64_t)sector[0x1A4 + i] << (8 * i);
+        if (stage_byte_offset != 2048ULL * BLOCK_SECTOR_SIZE ||
+            !block_read(0, 2048, 1, sector) ||
+            memcmp(sector, binary_limine_hdd_bin_data + BLOCK_SECTOR_SIZE,
+                   BLOCK_SECTOR_SIZE) != 0)
+            return fail("install Limine BIOS boot stages");
+    }
+
+    if (!prepare_maintenance_target(efi_mode))
+        return fail("prepare installed system maintenance target");
+
+    os_maintenance_request_t maintenance_request = {
+        .root_mount_path = "/mnt/vd0p2",
+        .confirmation = "UPDATE /mnt/vd0p2",
+        .operation = OS_MAINTENANCE_UPDATE_DISK
+    };
+    uint32_t previous_batch_begins = write_batch_begin_count;
+    uint32_t previous_batch_ends = write_batch_end_count;
+    strcpy(maintenance_request.confirmation, "UPDATE /mnt/vd0p2!");
+    if (installer_maintenance_run(&maintenance_request) >= 0 ||
+        write_batch_begin_count != previous_batch_begins ||
+        write_batch_end_count != previous_batch_ends)
+        return fail("reject maintenance with incorrect confirmation");
+
+    strcpy(maintenance_request.confirmation, "UPDATE /mnt/vd0p2");
+    if (installer_maintenance_run(&maintenance_request) != 0 ||
         !file_equals(
-            "/mnt/installer-efi/boot/kernel.elf",
+            "/mnt/vd0p2/tmp/live-temporary-file",
+            "from rootfs archive") ||
+        !file_equals(
+            "/mnt/vd0p2/home/keep.txt",
+            "keep user data") ||
+        !file_equals(
+            "/mnt/vd0p1/boot/kernel.elf",
             "test kernel image") ||
         !file_equals(
-            "/mnt/installer-efi/boot/limine/limine-bios.sys",
-            "bios stage file"))
-        return fail("install EFI executable and kernel");
-    int config_index = node_find(
-        "/mnt/installer-efi/boot/limine/limine.conf");
-    if (config_index < 0 ||
-        !strstr((const char *)nodes[config_index].data,
-                "root=VeRsitileOS"))
-        return fail("write installed-root Limine config");
+            "/mnt/vd0p1/boot/limine/limine.conf",
+            test_limine_config))
+        return fail("overlay update while preserving unrelated user data");
+    if (efi_mode)
+    {
+        if (!file_equals(
+                "/mnt/vd0p1/EFI/BOOT/BOOTX64.EFI",
+                "UEFI boot file"))
+            return fail("update UEFI boot files");
+        if (!add_file(
+                "/mnt/vd0p1/EFI/BOOT/BOOTX64.EFI",
+                "damaged"))
+            return fail("damage UEFI boot file test fixture");
+    }
+    else
+    {
+        if (!file_equals(
+                "/mnt/vd0p1/boot/limine/limine-bios.sys",
+                "bios stage file"))
+            return fail("update BIOS boot files");
+        if (!add_file(
+                "/mnt/vd0p1/boot/limine/limine-bios.sys",
+                "damaged"))
+            return fail("damage BIOS boot file test fixture");
+    }
 
-    uint8_t sector[BLOCK_SECTOR_SIZE];
-    if (!block_read(0, 0, 1, sector) ||
-        sector[510] != 0x55 || sector[511] != 0xAA ||
-        sector[446 + 4] != 0xEE)
-        return fail("preserve protective GPT MBR signature");
-    uint64_t stage_byte_offset = 0;
-    for (uint32_t i = 0; i < sizeof(stage_byte_offset); i++)
-        stage_byte_offset |= (uint64_t)sector[0x1A4 + i] << (8 * i);
-    if (stage_byte_offset != 2048ULL * BLOCK_SECTOR_SIZE ||
-        !block_read(0, 2048, 1, sector) ||
-        memcmp(sector, binary_limine_hdd_bin_data + BLOCK_SECTOR_SIZE,
-               BLOCK_SECTOR_SIZE) != 0)
-        return fail("install Limine BIOS boot stages");
+    maintenance_request.operation =
+        OS_MAINTENANCE_REPAIR_BOOTLOADER;
+    strcpy(maintenance_request.confirmation, "REPAIR /mnt/vd0p2");
+    if (installer_maintenance_run(&maintenance_request) != 0 ||
+        !file_equals(
+            "/mnt/vd0p1/boot/kernel.elf",
+            "test kernel image") ||
+        !file_equals(
+            "/mnt/vd0p1/boot/limine/limine.conf",
+            test_limine_config))
+        return fail("repair installed boot files");
+    if (efi_mode)
+    {
+        if (!file_equals(
+                "/mnt/vd0p1/EFI/BOOT/BOOTX64.EFI",
+                "UEFI boot file"))
+            return fail("repair UEFI bootloader");
+    }
+    else
+    {
+        uint8_t sector[BLOCK_SECTOR_SIZE];
+        if (!file_equals(
+                "/mnt/vd0p1/boot/limine/limine-bios.sys",
+                "bios stage file") ||
+            !block_read(0, 0, 1, sector) ||
+            sector[450] != 0x0C || sector[466] != 0x83 ||
+            sector[510] != 0x55 || sector[511] != 0xAA)
+            return fail("repair BIOS boot code preserving partition table");
+    }
+    if (write_batch_begin_count != previous_batch_begins + 2 ||
+        write_batch_end_count != previous_batch_ends + 2)
+        return fail("flush maintenance writes");
 
-    puts("Installer confirmation, GPT layout, rootfs extraction, UEFI, and BIOS passed");
+    puts(efi_mode
+             ? "Installer, in-place update, and UEFI boot repair passed"
+             : "Installer, in-place update, and BIOS boot repair passed");
     return 0;
 }

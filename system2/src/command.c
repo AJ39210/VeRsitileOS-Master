@@ -298,9 +298,36 @@ static int command_install(void)
         selected_device,
         strlen(selected_device) + 1);
 
+    put_text("\nInstallation format:\n");
+    put_text("  1) Legacy BIOS (MBR)\n");
+    put_text("  2) UEFI (GPT with an EFI System Partition)\n");
+    char mode_selection[8];
+    if (!read_input("Select format [1]: ", mode_selection,
+                    sizeof(mode_selection), true))
+    {
+        put_text("install: installation format was not read; disk unchanged\n");
+        return 1;
+    }
+    if (!mode_selection[0] || strcmp(mode_selection, "1") == 0)
+        request.mode = OS_INSTALL_MODE_LEGACY_BIOS;
+    else if (strcmp(mode_selection, "2") == 0)
+        request.mode = OS_INSTALL_MODE_EFI;
+    else
+    {
+        put_text("install: choose 1 for BIOS or 2 for UEFI; disk unchanged\n");
+        return 1;
+    }
+
     put_text("\nWARNING: Installing will erase every partition and file on ");
     put_text(request.device);
-    put_text(". It creates BIOS, EFI, and ext2 system partitions.\n");
+    if (request.mode == OS_INSTALL_MODE_EFI)
+        put_text(
+            ". It creates a GPT disk with an EFI System Partition and an "
+            "ext2 system partition. UEFI firmware is required.\n");
+    else
+        put_text(
+            ". It creates an MBR disk with a FAT32 BIOS boot partition and "
+            "an ext2 system partition.\n");
     put_text("Type WIPE ");
     put_text(request.device);
     put_text(" to confirm: ");
@@ -316,7 +343,9 @@ static int command_install(void)
 
     put_text("Installing VeRsitileOS on ");
     put_text(request.device);
-    put_text(" for both BIOS and UEFI...\n");
+    put_text(request.mode == OS_INSTALL_MODE_EFI
+                 ? " in UEFI mode...\n"
+                 : " in legacy BIOS mode...\n");
     int64_t result = os_install(&request);
     if (result < 0)
     {

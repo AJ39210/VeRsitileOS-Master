@@ -49,7 +49,8 @@ static void put_ipv4(const uint8_t address[4])
 }
 #endif
 
-#if defined(APP_PING) || defined(APP_LSBLK) || defined(APP_INSTALL)
+#if defined(APP_PING) || defined(APP_LSBLK) || defined(APP_INSTALL) || \
+    defined(APP_UPDATE_DISK) || defined(APP_REPAIR_BOOTLOADER)
 static void put_number(uint64_t value)
 {
     char digits[21];
@@ -139,7 +140,8 @@ static int command_lsblk(void)
 }
 #endif
 
-#if defined(APP_INSTALL)
+#if defined(APP_INSTALL) || defined(APP_UPDATE_DISK) || \
+    defined(APP_REPAIR_BOOTLOADER)
 static bool read_input(
     const char *prompt,
     char *buffer,
@@ -208,7 +210,9 @@ static bool read_input(
         return false;
     return true;
 }
+#endif
 
+#if defined(APP_INSTALL)
 static bool entry_is_partition(const char *name)
 {
     for (size_t i = 0; name[i]; i++)
@@ -298,9 +302,36 @@ static int command_install(void)
         selected_device,
         strlen(selected_device) + 1);
 
+    put_text("\nInstallation format:\n");
+    put_text("  1) Legacy BIOS (MBR)\n");
+    put_text("  2) UEFI (GPT with an EFI System Partition)\n");
+    char mode_selection[8];
+    if (!read_input("Select format [1]: ", mode_selection,
+                    sizeof(mode_selection), true))
+    {
+        put_text("install: installation format was not read; disk unchanged\n");
+        return 1;
+    }
+    if (!mode_selection[0] || strcmp(mode_selection, "1") == 0)
+        request.mode = OS_INSTALL_MODE_LEGACY_BIOS;
+    else if (strcmp(mode_selection, "2") == 0)
+        request.mode = OS_INSTALL_MODE_EFI;
+    else
+    {
+        put_text("install: choose 1 for BIOS or 2 for UEFI; disk unchanged\n");
+        return 1;
+    }
+
     put_text("\nWARNING: Installing will erase every partition and file on ");
     put_text(request.device);
-    put_text(". It creates BIOS, EFI, and ext2 system partitions.\n");
+    if (request.mode == OS_INSTALL_MODE_EFI)
+        put_text(
+            ". It creates a GPT disk with an EFI System Partition and an "
+            "ext2 system partition. UEFI firmware is required.\n");
+    else
+        put_text(
+            ". It creates an MBR disk with a FAT32 BIOS boot partition and "
+            "an ext2 system partition.\n");
     put_text("Type WIPE ");
     put_text(request.device);
     put_text(" to confirm: ");
@@ -316,7 +347,9 @@ static int command_install(void)
 
     put_text("Installing VeRsitileOS on ");
     put_text(request.device);
-    put_text(" for both BIOS and UEFI...\n");
+    put_text(request.mode == OS_INSTALL_MODE_EFI
+                 ? " in UEFI mode...\n"
+                 : " in legacy BIOS mode...\n");
     int64_t result = os_install(&request);
     if (result < 0)
     {
@@ -326,6 +359,158 @@ static int command_install(void)
         return 1;
     }
     put_text("Installation complete. Reboot and remove the installation media.\n");
+    return 0;
+}
+#endif
+
+#if defined(APP_UPDATE_DISK) || defined(APP_REPAIR_BOOTLOADER)
+static bool maintenance_path_join(
+    char *destination,
+    size_t capacity,
+    const char *parent,
+    const char *name
+)
+{
+    size_t parent_length = strlen(parent);
+    size_t name_length = strlen(name);
+    if (!parent_length || !name_length ||
+        parent_length + name_length + 2 > capacity)
+        return false;
+    memcpy(destination, parent, parent_length);
+    size_t position = parent_length;
+    if (destination[position - 1] != '/')
+        destination[position++] = '/';
+    memcpy(destination + position, name, name_length + 1);
+    return true;
+}
+
+static bool maintenance_file_exists(const char *path)
+{
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return false;
+    return fclose(file) == 0;
+}
+
+static bool is_installed_root(const char *mount_path)
+{
+    char config_path[256];
+    char kernel_path[256];
+    return maintenance_path_join(
+            config_path,
+            sizeof(config_path),
+            mount_path,
+            "etc/system/systemd/main.cfg") &&
+        maintenance_path_join(
+            kernel_path,
+            sizeof(kernel_path),
+            mount_path,
+            "boot/kernel.elf") &&
+        maintenance_file_exists(config_path) &&
+        maintenance_file_exists(kernel_path);
+}
+
+static bool list_installed_roots(void)
+{
+    os_directory_request_t request = { .capacity = 8 };
+    os_directory_entry_t entries[8];
+    memcpy(request.path, "/mnt", sizeof("/mnt"));
+    bool found = false;
+    put_text("Detected installed VeRsitileOS roots:\n");
+    for (;;)
+    {
+        int64_t count = os_readdir(&request, entries);
+        if (count < 0)
+        {
+            put_text("maintenance: cannot scan /mnt\n");
+            return false;
+        }
+        for (int64_t i = 0; i < count; i++)
+        {
+            if (!entries[i].is_directory)
+                continue;
+            char mount_path[256];
+            if (!maintenance_path_join(
+                    mount_path,
+                    sizeof(mount_path),
+                    "/mnt",
+                    entries[i].name) ||
+                !is_installed_root(mount_path))
+                continue;
+            put_text("  ");
+            put_text(mount_path);
+            put_text("\n");
+            found = true;
+        }
+        request.offset += (uint64_t)count;
+        if (count < (int64_t)(sizeof(entries) / sizeof(entries[0])))
+            break;
+        yield();
+    }
+    if (!found)
+        put_text("  (none found)\n");
+    return found;
+}
+
+static int command_maintenance(uint32_t operation)
+{
+    if (!list_installed_roots())
+        return 1;
+
+    os_maintenance_request_t request = { .operation = operation };
+    put_text("Installed root path: ");
+    if (!read_input(
+            "",
+            request.root_mount_path,
+            sizeof(request.root_mount_path),
+            false))
+    {
+        put_text("maintenance: target was not read; disk unchanged\n");
+        return 1;
+    }
+
+    if (operation == OS_MAINTENANCE_UPDATE_DISK)
+    {
+        put_text(
+            "\nThis overlays OS files from the live ISO. Files outside the "
+            "update archive are preserved.\n");
+        put_text(
+            "If interrupted, some OS files may be partially updated.\n");
+        put_text("Type UPDATE ");
+    }
+    else
+    {
+        put_text(
+            "\nThis rewrites boot files (and BIOS boot code when applicable); "
+            "it preserves the partition table and user files.\n");
+        put_text("Type REPAIR ");
+    }
+    put_text(request.root_mount_path);
+    put_text(" to confirm: ");
+    if (!read_input(
+            "",
+            request.confirmation,
+            sizeof(request.confirmation),
+            false))
+    {
+        put_text("maintenance: confirmation was not read; disk unchanged\n");
+        return 1;
+    }
+
+    int64_t result = os_maintenance(&request);
+    if (result < 0)
+    {
+        put_text(operation == OS_MAINTENANCE_UPDATE_DISK
+                     ? "update-disk: failed ("
+                     : "repair-bootloader: failed (");
+        put_number((uint64_t)-result);
+        put_text("); the target may need inspection before retrying\n");
+        return 1;
+    }
+
+    put_text(operation == OS_MAINTENANCE_UPDATE_DISK
+                 ? "Installed system update complete\n"
+                 : "Bootloader repair complete\n");
     return 0;
 }
 #endif
@@ -761,6 +946,14 @@ int main(int argc, char **argv)
     (void)argc;
     (void)argv;
     return command_install();
+#elif defined(APP_UPDATE_DISK)
+    (void)argc;
+    (void)argv;
+    return command_maintenance(OS_MAINTENANCE_UPDATE_DISK);
+#elif defined(APP_REPAIR_BOOTLOADER)
+    (void)argc;
+    (void)argv;
+    return command_maintenance(OS_MAINTENANCE_REPAIR_BOOTLOADER);
 #elif defined(APP_IFCONFIG)
     return command_ifconfig();
 #elif defined(APP_RESOLVE)

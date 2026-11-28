@@ -46,6 +46,8 @@ typedef struct
     uint32_t first_cluster;
     uint64_t size;
     uint64_t offset;
+    uint32_t current_cluster;
+    uint64_t current_cluster_index;
     uint64_t entry_lba;
     uint16_t entry_offset;
     bool is_directory;

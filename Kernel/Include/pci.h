@@ -44,6 +44,7 @@ bool pci_init(void);
 bool pci_is_initialized(void);
 uint32_t pci_device_count(void);
 const pci_device_t *pci_device_get(uint32_t index);
+bool pci_enable_io(const pci_device_t *device);
 bool pci_enable_memory(const pci_device_t *device);
 bool pci_enable_device(const pci_device_t *device, bool memory_space,
                        bool bus_master);

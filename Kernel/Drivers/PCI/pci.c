@@ -39,6 +39,8 @@ static const pci_vendor_entry_t vendors[] = {
 };
 
 static const pci_product_entry_t products[] = {
+    { 0x1002, 0x4380, "SB600 SATA Controller (IDE mode)" },
+    { 0x1002, 0x438C, "SB600 IDE Controller" },
     { 0x1234, 0x1111, "QEMU Standard VGA" },
     { 0x8086, 0x100E, "82540EM Gigabit Ethernet Controller" },
     { 0x8086, 0x24FD, "Wireless 8265 / 8275" },
@@ -341,6 +343,35 @@ static int32_t pci_device_index(const pci_device_t *device)
             return (int32_t)i;
     }
     return -1;
+}
+
+bool pci_enable_io(const pci_device_t *device)
+{
+    const int32_t index = pci_device_index(device);
+    if (index < 0)
+        return false;
+
+    const uint16_t original = config_read16(
+        device->bus,
+        device->device,
+        device->function,
+        0x04);
+    const uint16_t command = original | 1U;
+    if (command != original)
+        config_write16(
+            device->bus,
+            device->device,
+            device->function,
+            0x04,
+            command);
+
+    const uint16_t enabled = config_read16(
+        device->bus,
+        device->device,
+        device->function,
+        0x04);
+    devices[index].command = enabled;
+    return (enabled & 1U) != 0;
 }
 
 bool pci_enable_device(const pci_device_t *device, bool memory_space,

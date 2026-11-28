@@ -21,6 +21,7 @@ typedef bool (*block_write_fn)(
     uint32_t count,
     const void *buffer
 );
+typedef bool (*block_flush_fn)(void *context);
 
 typedef struct
 {
@@ -31,6 +32,7 @@ typedef struct
     void *context;
     block_read_fn read;
     block_write_fn write;
+    block_flush_fn flush;
 } block_device_t;
 
 bool block_register(const block_device_t *device);
@@ -48,5 +50,8 @@ bool block_write(
     uint32_t count,
     const void *buffer
 );
+bool block_flush(uint32_t device_index);
+bool block_write_batch_begin(uint32_t device_index);
+bool block_write_batch_end(uint32_t device_index);
 
 #endif

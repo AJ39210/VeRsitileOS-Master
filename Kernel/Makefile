@@ -87,7 +87,7 @@ KERNEL_CONFIG_SIGNATURE_FILE = $(BUILD)/kernel-config.signature
 CONFIG_SIGNATURE = $(shell sed '/^[[:space:]]*DRIVER_ENABLE_/d' config.cfg | cksum)
 ACTIVE_CONFIG_SIGNATURE = $(shell cat $(KERNEL_CONFIG_SIGNATURE_FILE) 2>/dev/null)
 
-.PHONY: all kernel modules module-signing-key libc graphics-libs libx doom rootfs iso run run-debug run-disk cfg clean clr help test-ext2 test-gpt test-fat32 test-installer test-rtl810x test-ar5007eg test-libx
+.PHONY: all kernel modules module-signing-key libc graphics-libs libx doom rootfs iso run run-debug run-disk cfg clean clr help test-block test-ext2 test-gpt test-fat32 test-installer test-rtl810x test-ar5007eg test-libx
 .PHONY: FORCE_CONFIG_SIGNATURE
 
 HOST_CC ?= gcc
@@ -372,6 +372,13 @@ test-ext2:
 	$(BUILD)/tests/ext2_test $(BUILD)/tests/ext2.img
 	e2fsck -fn $(BUILD)/tests/ext2.img
 
+test-block:
+	mkdir -p $(BUILD)/tests
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror \
+		-I Include tests/block_test.c Kernel/block.c \
+		-o $(BUILD)/tests/block_test
+	$(BUILD)/tests/block_test
+
 test-gpt:
 	mkdir -p $(BUILD)/tests
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror \
@@ -394,6 +401,7 @@ test-installer:
 		tests/installer_test.c fs/installer.c \
 		-o $(BUILD)/tests/installer_test
 	$(BUILD)/tests/installer_test
+	$(BUILD)/tests/installer_test efi
 
 test-rtl810x:
 	mkdir -p $(BUILD)/tests
@@ -450,7 +458,8 @@ iso: rootfs kernel modules $(USER_ELF) $(USER_TERMINAL) $(USER_SYSTEMD) \
 	cp $(LIMINE)/limine.conf $(ISO_ROOT)/boot/limine/
 	cp $(LIMINE)/versitile-wallpaper.png $(ISO_ROOT)/boot/limine/
 	cp -a $(ROOT)/system/. $(ISO_ROOT)/
-	mkdir -p $(ISO_ROOT)/system/install
+	mkdir -p $(ISO_ROOT)/system
+	mv $(ISO_ROOT)/install $(ISO_ROOT)/system/install
 	cp $(ROOTFS_ARCHIVE) $(ISO_ROOT)/system/install/rootfs.tar
 	mkdir -p $(ISO_ROOT)/bin
 	cp $(USER_ELF) $(ISO_ROOT)/bin/elf_test

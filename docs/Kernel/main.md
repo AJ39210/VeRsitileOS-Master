@@ -4,7 +4,7 @@ This documentation mirrors the source layout in [`Kernel/`](../../Kernel/). Each
 
 ## Source areas
 
-- [Block devices](Block/main.md) — ATA PIO, ATAPI, and the shared block-device interface.
+- [Block devices](Block/main.md) — ATA PIO, AHCI/SATA, ATAPI, and the shared block-device interface.
 - [Drivers](Drivers/main.md) — device drivers grouped by hardware family.
 - [DRM](drm/main.md) — framebuffer, drawing, and presentation API.
 - [Filesystems](fs/main.md) — VFS and mounted filesystem implementations.

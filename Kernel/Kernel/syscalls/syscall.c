@@ -807,7 +807,47 @@ irq_frame_t *syscall_dispatch(irq_frame_t *frame)
                     sizeof(request)))
                 result = -SYSCALL_EFAULT;
             else
+            {
+                uint64_t interrupt_flags;
+                /* The syscall gate masks PIT ticks during installation. */
+                __asm__ volatile (
+                    "pushfq\n\t"
+                    "popq %0\n\t"
+                    "sti"
+                    : "=r"(interrupt_flags)
+                    :
+                    : "memory"
+                );
                 result = installer_run(&request);
+                if (!(interrupt_flags & (1ULL << 9)))
+                    __asm__ volatile ("cli" ::: "memory");
+            }
+            break;
+        }
+
+        case SYS_MAINTENANCE:
+        {
+            os_maintenance_request_t request;
+            if (!task_copy_from_user(
+                    &request,
+                    frame->rdi,
+                    sizeof(request)))
+                result = -SYSCALL_EFAULT;
+            else
+            {
+                uint64_t interrupt_flags;
+                __asm__ volatile (
+                    "pushfq\n\t"
+                    "popq %0\n\t"
+                    "sti"
+                    : "=r"(interrupt_flags)
+                    :
+                    : "memory"
+                );
+                result = installer_maintenance_run(&request);
+                if (!(interrupt_flags & (1ULL << 9)))
+                    __asm__ volatile ("cli" ::: "memory");
+            }
             break;
         }
 

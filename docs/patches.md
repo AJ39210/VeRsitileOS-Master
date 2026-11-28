@@ -1,4 +1,4 @@
-VeRsitileOS - Added Features
+VeRsitileOS - Features
 
 Status:
     XX = built and tested in at least one build or QEMU run ( basicly its tested and it runs well)
@@ -98,6 +98,7 @@ Not implemented or not complete
 
 Other
     X  Human Interface Device (HID) (Boot-protocol USB keyboard and mouse supported over xHCI polling; tested with QEMU USB devices)
+    XX  installer ( Added Legacy bios support + UEFI system support )
 
 
 Check more about stuff and things in staging.md ight ? 

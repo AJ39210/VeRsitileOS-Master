@@ -656,6 +656,13 @@ bool fat32_is_directory(fat32_volume_t *volume, const char *path)
     return lookup_path(volume, path, &entry) && entry.is_directory;
 }
 
+static bool fat32_file_cluster_for_index(
+    fat32_file_t *file,
+    uint64_t target_index,
+    bool extend,
+    uint32_t *target_cluster
+);
+
 int64_t fat32_open(
     fat32_volume_t *volume,
     const char *path,
@@ -671,6 +678,7 @@ int64_t fat32_open(
         .volume = volume,
         .first_cluster = entry.first_cluster,
         .size = entry.size,
+        .current_cluster = entry.first_cluster,
         .entry_lba = entry.entry_lba,
         .entry_offset = entry.entry_offset,
         .is_directory = entry.is_directory
@@ -695,33 +703,23 @@ int64_t fat32_read(fat32_file_t *file, void *buffer, uint64_t size)
         (uint64_t)volume->sectors_per_cluster * BLOCK_SECTOR_SIZE;
     uint64_t total = 0;
     uint8_t sector[BLOCK_SECTOR_SIZE];
-    uint64_t cluster_index = 0;
-    uint32_t cluster = file->first_cluster;
     uint64_t target_cluster = file->offset / cluster_size;
-    if (target_cluster >= volume->cluster_count)
+    uint32_t cluster;
+    if (!fat32_file_cluster_for_index(
+            file, target_cluster, false, &cluster))
         return -1;
-    while (cluster_index < target_cluster)
-    {
-        uint32_t next;
-        bool end;
-        if (!fat_next_cluster(volume, cluster, &next, &end) || end)
-            return -1;
-        cluster = next;
-        cluster_index++;
-    }
+    uint64_t cluster_index = target_cluster;
     while (total < size)
     {
         uint64_t position = file->offset + total;
         uint64_t target = position / cluster_size;
         if (target != cluster_index)
         {
-            uint32_t next;
-            bool end;
             if (target != cluster_index + 1 ||
-                !fat_next_cluster(volume, cluster, &next, &end) || end)
+                !fat32_file_cluster_for_index(
+                    file, target, false, &cluster))
                 return total ? (int64_t)total : -1;
-            cluster = next;
-            cluster_index++;
+            cluster_index = target;
         }
         uint32_t cluster_offset = (uint32_t)(position % cluster_size);
 
@@ -1002,26 +1000,47 @@ static bool fat32_free_chain(fat32_volume_t *volume, uint32_t first_cluster)
     return false;
 }
 
-static bool fat32_cluster_for_index(
-    fat32_volume_t *volume,
-    uint32_t first_cluster,
+static bool fat32_file_cluster_for_index(
+    fat32_file_t *file,
     uint64_t target_index,
+    bool extend,
     uint32_t *target_cluster
 )
 {
-    if (!volume || !target_cluster ||
-        !cluster_valid(volume, first_cluster) ||
-        target_index >= volume->cluster_count)
+    if (!file || !file->volume || !target_cluster ||
+        !cluster_valid(file->volume, file->first_cluster) ||
+        target_index >= file->volume->cluster_count)
         return false;
-    uint32_t cluster = first_cluster;
-    for (uint64_t index = 0; index < target_index; index++)
+
+    fat32_volume_t *volume = file->volume;
+    uint32_t cluster = file->first_cluster;
+    uint64_t index = 0;
+    if (file->current_cluster &&
+        file->current_cluster_index <= target_index &&
+        cluster_valid(volume, file->current_cluster))
+    {
+        cluster = file->current_cluster;
+        index = file->current_cluster_index;
+    }
+
+    while (index < target_index)
     {
         uint32_t next;
         bool end;
-        if (!fat_next_cluster(volume, cluster, &next, &end) || end)
+        if (!fat_next_cluster(volume, cluster, &next, &end))
             return false;
+        if (end)
+        {
+            if (!extend ||
+                !fat32_allocate_cluster(volume, &next) ||
+                !fat_write_entry(volume, cluster, next))
+                return false;
+        }
         cluster = next;
+        index++;
     }
+    file->current_cluster = cluster;
+    file->current_cluster_index = index;
     *target_cluster = cluster;
     return true;
 }
@@ -1496,6 +1515,7 @@ int64_t fat32_open_write(
             .volume = volume,
             .first_cluster = entry.first_cluster,
             .size = entry.size,
+            .current_cluster = entry.first_cluster,
             .entry_lba = entry.entry_lba,
             .entry_offset = entry.entry_offset
         };
@@ -1506,6 +1526,8 @@ int64_t fat32_open_write(
                 return -SYSCALL_EIO;
             file->first_cluster = 0;
             file->size = 0;
+            file->current_cluster = 0;
+            file->current_cluster_index = 0;
         }
         return 0;
     }
@@ -1590,29 +1612,15 @@ int64_t fat32_write(
         {
             if (!fat32_allocate_cluster(volume, &file->first_cluster))
                 return written ? (int64_t)written : -SYSCALL_ENOSPC;
+            file->current_cluster = file->first_cluster;
+            file->current_cluster_index = 0;
             if (!fat32_update_short_entry(
                     file, file->first_cluster, (uint32_t)file->size))
                 return written ? (int64_t)written : -SYSCALL_EIO;
         }
-        if (!fat32_cluster_for_index(
-                volume,
-                file->first_cluster,
-                cluster_index,
-                &cluster))
-        {
-            uint32_t last_cluster;
-            if (!fat32_cluster_for_index(
-                    volume,
-                    file->first_cluster,
-                    cluster_index - 1,
-                    &last_cluster))
-                return written ? (int64_t)written : -SYSCALL_EIO;
-            uint32_t next_cluster;
-            if (!fat32_allocate_cluster(volume, &next_cluster) ||
-                !fat_write_entry(volume, last_cluster, next_cluster))
-                return written ? (int64_t)written : -SYSCALL_ENOSPC;
-            cluster = next_cluster;
-        }
+        if (!fat32_file_cluster_for_index(
+                file, cluster_index, true, &cluster))
+            return written ? (int64_t)written : -SYSCALL_ENOSPC;
         uint32_t cluster_offset = (uint32_t)(position % cluster_size);
         uint32_t sector_index = cluster_offset / BLOCK_SECTOR_SIZE;
         uint32_t sector_offset = cluster_offset % BLOCK_SECTOR_SIZE;
@@ -1621,7 +1629,9 @@ int64_t fat32_write(
             amount = size - written;
         uint64_t lba;
         uint8_t sector[BLOCK_SECTOR_SIZE];
-        if (!cluster_lba(volume, cluster, sector_index, &lba) ||
+        if (!cluster_lba(volume, cluster, sector_index, &lba))
+            return written ? (int64_t)written : -SYSCALL_EIO;
+        if ((sector_offset || amount != BLOCK_SECTOR_SIZE) &&
             !partition_read(volume, lba, sector))
             return written ? (int64_t)written : -SYSCALL_EIO;
         for (uint64_t i = 0; i < amount; i++)

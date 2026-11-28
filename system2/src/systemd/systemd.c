@@ -18,6 +18,7 @@
 static const char *systemd_config_path;
 static uint32_t log_level = 4;
 static uint32_t watchdog_seconds;
+static bool watchdog_feed_error_reported;
 
 typedef enum
 {
@@ -150,6 +151,18 @@ static void status_warning(const char *message)
     status_message(STATUS_WARNING, COLOR_ORANGE, "[WARN ] ", "%s", message);
 }
 
+static void watchdog_heartbeat(void)
+{
+    if (!watchdog_seconds ||
+        os_systemd_watchdog(watchdog_seconds) >= 0)
+        return;
+    if (!watchdog_feed_error_reported)
+    {
+        status_failed("could not feed the systemd watchdog");
+        watchdog_feed_error_reported = true;
+    }
+}
+
 static bool parse_unsigned(
     const char *text,
     uint32_t maximum,
@@ -254,6 +267,7 @@ static uint32_t directory_entry_count(const char *path)
     uint32_t total = 0;
     for (;;)
     {
+        watchdog_heartbeat();
         int64_t count = os_readdir(&request, entries);
         if (count < 0 || (uint64_t)count > request.capacity ||
             (uint64_t)count > UINT32_MAX - total)
@@ -263,6 +277,134 @@ static uint32_t directory_entry_count(const char *path)
         total += (uint32_t)count;
         request.offset += (uint64_t)count;
     }
+}
+
+static bool parse_module_version(
+    const char *text,
+    uint32_t components[8],
+    size_t *component_count
+)
+{
+    size_t count = 0;
+    const char *cursor = text;
+    while (*cursor)
+    {
+        if (count == 8 || *cursor < '0' || *cursor > '9')
+            return false;
+        uint32_t component = 0;
+        do
+        {
+            uint32_t digit = (uint32_t)(*cursor - '0');
+            if (component > (UINT32_MAX - digit) / 10)
+                return false;
+            component = component * 10 + digit;
+            cursor++;
+        } while (*cursor >= '0' && *cursor <= '9');
+        components[count++] = component;
+        if (!*cursor)
+            break;
+        if (*cursor != '.' || !cursor[1])
+            return false;
+        cursor++;
+    }
+    if (count < 2)
+        return false;
+    *component_count = count;
+    return true;
+}
+
+static bool module_version_is_newer(
+    const char *candidate,
+    const char *current
+)
+{
+    uint32_t candidate_components[8] = {0};
+    uint32_t current_components[8] = {0};
+    size_t candidate_count = 0;
+    size_t current_count = 0;
+    if (!parse_module_version(
+            candidate, candidate_components, &candidate_count))
+        return false;
+    if (!parse_module_version(current, current_components, &current_count))
+        return true;
+
+    size_t count = candidate_count > current_count
+        ? candidate_count
+        : current_count;
+    for (size_t i = 0; i < count; i++)
+    {
+        uint32_t candidate_part =
+            i < candidate_count ? candidate_components[i] : 0;
+        uint32_t current_part =
+            i < current_count ? current_components[i] : 0;
+        if (candidate_part != current_part)
+            return candidate_part > current_part;
+    }
+    return false;
+}
+
+static bool select_module_directory(
+    const char *root,
+    char *selected_path,
+    size_t selected_capacity,
+    bool *version_found
+)
+{
+    size_t root_length = strlen(root);
+    if (!root_length || root_length >= LINE_SIZE ||
+        root_length >= selected_capacity)
+        return false;
+
+    char root_path[LINE_SIZE];
+    memcpy(root_path, root, root_length + 1);
+    while (root_length > 1 && root_path[root_length - 1] == '/')
+        root_path[--root_length] = '\0';
+
+    os_directory_entry_t entries[8];
+    os_directory_request_t request = {
+        .capacity = sizeof(entries) / sizeof(entries[0])
+    };
+    memcpy(request.path, root_path, root_length + 1);
+    char latest_version[LINE_SIZE] = {0};
+    bool found = false;
+    for (;;)
+    {
+        watchdog_heartbeat();
+        int64_t count = os_readdir(&request, entries);
+        if (count < 0 || (uint64_t)count > request.capacity)
+            return false;
+        if (!count)
+            break;
+        for (int64_t i = 0; i < count; i++)
+        {
+            uint32_t components[8] = {0};
+            size_t component_count = 0;
+            if (!entries[i].is_directory ||
+                !parse_module_version(
+                    entries[i].name, components, &component_count))
+                continue;
+            if (!found || module_version_is_newer(
+                    entries[i].name, latest_version))
+            {
+                size_t version_length = strlen(entries[i].name);
+                if (version_length >= sizeof(latest_version))
+                    return false;
+                memcpy(latest_version, entries[i].name, version_length + 1);
+                found = true;
+            }
+        }
+        request.offset += (uint64_t)count;
+    }
+
+    int path_length = found
+        ? snprintf(
+              selected_path, selected_capacity, "%s/%s",
+              root_path, latest_version)
+        : snprintf(selected_path, selected_capacity, "%s", root_path);
+    if (path_length < 0 || (size_t)path_length >= selected_capacity)
+        return false;
+    *version_found = found;
+    return true;
 }
 
 static bool verify_configured_paths(void)
@@ -280,6 +422,7 @@ static bool verify_configured_paths(void)
     uint32_t failures = 0;
     while (fgets(line, sizeof(line), config))
     {
+        watchdog_heartbeat();
         trim_line(line);
         if (line[0] == '#' || !line[0])
             continue;
@@ -380,6 +523,7 @@ static void report_system_identity(void)
     char value[LINE_SIZE];
     for (size_t i = 0; i < sizeof(settings) / sizeof(settings[0]); i++)
     {
+        watchdog_heartbeat();
         if (!config_value(
                 systemd_config_path, settings[i].key,
                 value_path, sizeof(value_path)) ||
@@ -409,28 +553,42 @@ static void report_system_identity(void)
 
 static void report_kernel_modules(void)
 {
-    char modules_path[LINE_SIZE];
-    if (!config_value(systemd_config_path, "Modules", modules_path,
-                      sizeof(modules_path)))
+    char modules_root[LINE_SIZE];
+    if (!config_value(systemd_config_path, "Modules", modules_root,
+                      sizeof(modules_root)))
     {
         status_failed("kernel module directory is not configured");
         return;
     }
 
-    uint32_t entries = directory_entry_count(modules_path);
+    uint32_t entries = directory_entry_count(modules_root);
     if (entries == UINT32_MAX)
     {
         status_info("kernel module directory is absent; drivers are built in");
         return;
     }
 
+    char modules_path[LINE_SIZE];
+    bool version_found = false;
+    if (!select_module_directory(
+            modules_root,
+            modules_path,
+            sizeof(modules_path),
+            &version_found))
+    {
+        status_failed("could not select kernel module directory");
+        return;
+    }
+    if (version_found)
+        status_message(
+            STATUS_INFO, COLOR_YELLOW, "[ INFO ] ",
+            "using newest kernel module directory %s", modules_path);
+
     os_directory_entry_t items[8];
     os_directory_request_t request = {
         .capacity = sizeof(items) / sizeof(items[0])
     };
     size_t length = strlen(modules_path);
-    while (length > 1 && modules_path[length - 1] == '/')
-        modules_path[--length] = '\0';
     memcpy(request.path, modules_path, length + 1);
     uint32_t ko_count = 0;
     uint32_t loaded_count = 0;
@@ -438,6 +596,7 @@ static void report_kernel_modules(void)
     bool scan_failed = false;
     for (;;)
     {
+        watchdog_heartbeat();
         int64_t count = os_readdir(&request, items);
         if (count < 0 || (uint64_t)count > request.capacity)
         {
@@ -471,7 +630,9 @@ static void report_kernel_modules(void)
                     continue;
                 }
 
+                watchdog_heartbeat();
                 int64_t result = os_module_load(module_path);
+                watchdog_heartbeat();
                 if (result == 0)
                 {
                     status_message(
@@ -513,8 +674,7 @@ static void report_kernel_modules(void)
 
 static void systemd_yield(void)
 {
-    if (watchdog_seconds)
-        (void)os_systemd_watchdog(watchdog_seconds);
+    watchdog_heartbeat();
     yield();
 }
 

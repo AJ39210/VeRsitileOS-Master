@@ -4,11 +4,13 @@
 
 #include "ata_pio.h"
 #include "block.h"
+#include "pci.h"
 #include "serial.h"
 
 #define ATA_DEVICE_LIMIT 4
 #define ATA_PIO_TIMEOUT 1000000
 #define ATA_LBA28_LIMIT 0x10000000ULL
+#define ATA_LBA48_LIMIT 0x0001000000000000ULL
 
 #define ATA_REG_DATA 0
 #define ATA_REG_ERROR 1
@@ -23,7 +25,10 @@
 #define ATA_CMD_IDENTIFY 0xEC
 #define ATA_CMD_READ_SECTORS 0x20
 #define ATA_CMD_WRITE_SECTORS 0x30
+#define ATA_CMD_READ_SECTORS_EXT 0x24
+#define ATA_CMD_WRITE_SECTORS_EXT 0x34
 #define ATA_CMD_CACHE_FLUSH 0xE7
+#define ATA_MAX_SECTORS_PER_COMMAND 255
 
 #define ATA_STATUS_ERR 0x01
 #define ATA_STATUS_DRQ 0x08
@@ -35,10 +40,19 @@ typedef struct
     uint16_t io_base;
     uint16_t control_base;
     uint64_t sector_count;
+    uint8_t channel_index;
+    bool lba48;
     bool slave;
     bool online;
     bool writable;
 } ata_device_t;
+
+typedef struct
+{
+    uint16_t io_base;
+    uint16_t control_base;
+    bool configured;
+} ata_channel_config_t;
 
 static ata_device_t devices[ATA_DEVICE_LIMIT];
 static bool channel_busy[2];
@@ -129,12 +143,28 @@ static bool ata_probe(ata_device_t *device)
     if (!(identify[49] & (1U << 9)))
         return false;
 
-    uint64_t sectors = (uint32_t)identify[60] |
-        ((uint32_t)identify[61] << 16);
+    uint64_t sectors;
+    device->lba48 = (identify[83] & (1U << 10)) != 0;
+    if (device->lba48)
+    {
+        sectors = (uint64_t)identify[100] |
+            ((uint64_t)identify[101] << 16) |
+            ((uint64_t)identify[102] << 32) |
+            ((uint64_t)identify[103] << 48);
+        if (!sectors)
+            device->lba48 = false;
+        else if (sectors > ATA_LBA48_LIMIT)
+            sectors = ATA_LBA48_LIMIT;
+    }
+    if (!device->lba48)
+    {
+        sectors = (uint32_t)identify[60] |
+            ((uint32_t)identify[61] << 16);
+        if (sectors > ATA_LBA28_LIMIT)
+            sectors = ATA_LBA28_LIMIT;
+    }
     if (!sectors)
         return false;
-    if (sectors > ATA_LBA28_LIMIT)
-        sectors = ATA_LBA28_LIMIT;
     device->sector_count = sectors;
     device->online = true;
     device->writable = true;
@@ -152,12 +182,16 @@ static bool ata_transfer(
     if (!device || !device->online || !buffer || !count ||
         lba >= device->sector_count ||
         count > device->sector_count - lba ||
-        lba >= ATA_LBA28_LIMIT ||
-        count > ATA_LBA28_LIMIT - lba ||
+        (!device->lba48 &&
+            (lba >= ATA_LBA28_LIMIT ||
+             count > ATA_LBA28_LIMIT - lba)) ||
+        (device->lba48 &&
+            (lba >= ATA_LBA48_LIMIT ||
+             count > ATA_LBA48_LIMIT - lba)) ||
         (write && !device->writable))
         return false;
 
-    uint32_t channel = device->io_base == 0x1F0 ? 0 : 1;
+    uint32_t channel = device->channel_index;
     uint64_t interrupt_flags;
     __asm__ volatile (
         "pushfq\n\t"
@@ -177,13 +211,16 @@ static bool ata_transfer(
 
     bool success = true;
     uint8_t *bytes = buffer;
-    for (uint32_t sector = 0; sector < count && success; sector++)
+    uint32_t transferred = 0;
+    while (transferred < count && success)
     {
-        uint32_t current_lba = (uint32_t)(lba + sector);
-        outb(device->io_base + ATA_REG_DRIVE,
-            (uint8_t)(0xE0 |
-                (device->slave ? 0x10 : 0) |
-                ((current_lba >> 24) & 0x0F)));
+        uint32_t batch = count - transferred;
+        if (batch > ATA_MAX_SECTORS_PER_COMMAND)
+            batch = ATA_MAX_SECTORS_PER_COMMAND;
+        uint64_t current_lba = lba + transferred;
+        outb(
+            device->io_base + ATA_REG_DRIVE,
+            (uint8_t)(0xE0 | (device->slave ? 0x10 : 0)));
         ata_delay(device);
         if (!ata_wait_not_busy(device))
         {
@@ -195,62 +232,142 @@ static bool ata_transfer(
             break;
         }
 
-        outb(device->io_base + ATA_REG_ERROR, 0);
-        outb(device->io_base + ATA_REG_SECTOR_COUNT, 1);
-        outb(device->io_base + ATA_REG_LBA_LOW, (uint8_t)current_lba);
-        outb(
-            device->io_base + ATA_REG_LBA_MID,
-            (uint8_t)(current_lba >> 8));
-        outb(
-            device->io_base + ATA_REG_LBA_HIGH,
-            (uint8_t)(current_lba >> 16));
-        outb(
-            device->io_base + ATA_REG_COMMAND,
-            write ? ATA_CMD_WRITE_SECTORS : ATA_CMD_READ_SECTORS);
-
-        if (!ata_wait_data(device))
+        if (device->lba48)
         {
-            serial_log_begin(SERIAL_LOG_WARN);
-            serial_write("ATA disk did not provide sector data, status ");
-            serial_write_hex(inb(device->io_base + ATA_REG_STATUS));
-            serial_write(" error ");
-            serial_write_hex(inb(device->io_base + ATA_REG_ERROR));
-            serial_log_end();
-            success = false;
-            break;
-        }
-
-        uint8_t *sector_buffer = bytes + (size_t)sector * BLOCK_SECTOR_SIZE;
-        if (write)
-        {
-            for (uint32_t word = 0; word < BLOCK_SECTOR_SIZE / 2; word++)
-                outw(
-                    device->io_base + ATA_REG_DATA,
-                    (uint16_t)sector_buffer[word * 2] |
-                        ((uint16_t)sector_buffer[word * 2 + 1] << 8));
-            if (!ata_wait_not_busy(device))
-            {
-                serial_log(SERIAL_LOG_WARN, "ATA write did not finish");
-                success = false;
-            }
+            outb(device->io_base + ATA_REG_ERROR, 0);
+            outb(device->io_base + ATA_REG_ERROR, 0);
+            outb(device->io_base + ATA_REG_SECTOR_COUNT, 0);
+            outb(
+                device->io_base + ATA_REG_LBA_LOW,
+                (uint8_t)(current_lba >> 24));
+            outb(
+                device->io_base + ATA_REG_LBA_MID,
+                (uint8_t)(current_lba >> 32));
+            outb(
+                device->io_base + ATA_REG_LBA_HIGH,
+                (uint8_t)(current_lba >> 40));
+            outb(
+                device->io_base + ATA_REG_SECTOR_COUNT,
+                (uint8_t)batch);
+            outb(
+                device->io_base + ATA_REG_LBA_LOW,
+                (uint8_t)current_lba);
+            outb(
+                device->io_base + ATA_REG_LBA_MID,
+                (uint8_t)(current_lba >> 8));
+            outb(
+                device->io_base + ATA_REG_LBA_HIGH,
+                (uint8_t)(current_lba >> 16));
+            outb(
+                device->io_base + ATA_REG_COMMAND,
+                write ? ATA_CMD_WRITE_SECTORS_EXT :
+                    ATA_CMD_READ_SECTORS_EXT);
         }
         else
         {
-            for (uint32_t word = 0; word < BLOCK_SECTOR_SIZE / 2; word++)
+            outb(device->io_base + ATA_REG_ERROR, 0);
+            outb(
+                device->io_base + ATA_REG_SECTOR_COUNT,
+                (uint8_t)batch);
+            outb(
+                device->io_base + ATA_REG_LBA_LOW,
+                (uint8_t)current_lba);
+            outb(
+                device->io_base + ATA_REG_LBA_MID,
+                (uint8_t)(current_lba >> 8));
+            outb(
+                device->io_base + ATA_REG_LBA_HIGH,
+                (uint8_t)(current_lba >> 16));
+            outb(
+                device->io_base + ATA_REG_COMMAND,
+                write ? ATA_CMD_WRITE_SECTORS : ATA_CMD_READ_SECTORS);
+        }
+
+        for (uint32_t sector = 0; sector < batch; sector++)
+        {
+            if (!ata_wait_data(device))
             {
-                uint16_t value = inw(device->io_base + ATA_REG_DATA);
-                sector_buffer[word * 2] = (uint8_t)value;
-                sector_buffer[word * 2 + 1] = (uint8_t)(value >> 8);
+                serial_log_begin(SERIAL_LOG_WARN);
+                serial_write("ATA disk did not provide sector data, status ");
+                serial_write_hex(inb(device->io_base + ATA_REG_STATUS));
+                serial_write(" error ");
+                serial_write_hex(inb(device->io_base + ATA_REG_ERROR));
+                serial_log_end();
+                success = false;
+                break;
+            }
+
+            uint8_t *sector_buffer = bytes +
+                (size_t)(transferred + sector) * BLOCK_SECTOR_SIZE;
+            if (write)
+            {
+                for (uint32_t word = 0;
+                     word < BLOCK_SECTOR_SIZE / 2;
+                     word++)
+                    outw(
+                        device->io_base + ATA_REG_DATA,
+                        (uint16_t)sector_buffer[word * 2] |
+                            ((uint16_t)sector_buffer[word * 2 + 1] << 8));
+            }
+            else
+            {
+                for (uint32_t word = 0;
+                     word < BLOCK_SECTOR_SIZE / 2;
+                     word++)
+                {
+                    uint16_t value = inw(device->io_base + ATA_REG_DATA);
+                    sector_buffer[word * 2] = (uint8_t)value;
+                    sector_buffer[word * 2 + 1] =
+                        (uint8_t)(value >> 8);
+                }
             }
         }
+
+        if (success && !ata_wait_not_busy(device))
+            success = false;
+        transferred += batch;
     }
 
-    if (success && write)
+    channel_busy[channel] = false;
+    if (interrupt_flags & (1ULL << 9))
+        __asm__ volatile ("sti" ::: "memory");
+    return success;
+}
+
+static bool ata_flush(void *context)
+{
+    ata_device_t *device = context;
+    if (!device || !device->online)
+        return false;
+    uint32_t channel = device->channel_index;
+    uint64_t interrupt_flags;
+    __asm__ volatile (
+        "pushfq\n\t"
+        "popq %0\n\t"
+        "cli"
+        : "=r"(interrupt_flags)
+        :
+        : "memory"
+    );
+    if (channel_busy[channel])
     {
-        outb(device->io_base + ATA_REG_COMMAND, ATA_CMD_CACHE_FLUSH);
-        success = ata_wait_not_busy(device);
+        if (interrupt_flags & (1ULL << 9))
+            __asm__ volatile ("sti" ::: "memory");
+        return false;
     }
-
+    channel_busy[channel] = true;
+    outb(device->io_base + ATA_REG_DRIVE,
+        (uint8_t)(0xE0 | (device->slave ? 0x10 : 0)));
+    ata_delay(device);
+    if (!ata_wait_not_busy(device))
+    {
+        channel_busy[channel] = false;
+        if (interrupt_flags & (1ULL << 9))
+            __asm__ volatile ("sti" ::: "memory");
+        return false;
+    }
+    outb(device->io_base + ATA_REG_COMMAND, ATA_CMD_CACHE_FLUSH);
+    bool success = ata_wait_not_busy(device);
     channel_busy[channel] = false;
     if (interrupt_flags & (1ULL << 9))
         __asm__ volatile ("sti" ::: "memory");
@@ -274,18 +391,111 @@ static bool ata_write(
 
 uint32_t ata_pio_init(void)
 {
-    static const uint16_t io_bases[2] = { 0x1F0, 0x170 };
-    static const uint16_t control_bases[2] = { 0x3F6, 0x376 };
+    ata_channel_config_t channels[2] = {
+        { .io_base = 0x1F0, .control_base = 0x3F6, .configured = true },
+        { .io_base = 0x170, .control_base = 0x376, .configured = true }
+    };
+    bool native_channels[2] = { false, false };
+    uint32_t ide_controller_count = pci_is_initialized()
+        ? pci_class_device_count(0x01, 0x01)
+        : 0;
+
+    for (uint32_t i = 0; i < ide_controller_count; i++)
+    {
+        const pci_device_t *controller =
+            pci_class_device_get(0x01, 0x01, i);
+        if (!controller)
+            continue;
+
+        const bool primary_native =
+            (controller->programming_interface & 0x01U) != 0;
+        const bool secondary_native =
+            (controller->programming_interface & 0x04U) != 0;
+        if (primary_native && !native_channels[0])
+        {
+            native_channels[0] = true;
+            channels[0].configured = false;
+        }
+        if (secondary_native && !native_channels[1])
+        {
+            native_channels[1] = true;
+            channels[1].configured = false;
+        }
+
+        if (!pci_enable_io(controller))
+        {
+            serial_log(
+                SERIAL_LOG_WARN,
+                "Could not enable I/O decoding for PCI IDE controller");
+            continue;
+        }
+
+        for (uint32_t channel = 0; channel < 2; channel++)
+        {
+            const bool channel_native = channel == 0
+                ? primary_native
+                : secondary_native;
+            if (!channel_native || channels[channel].configured)
+                continue;
+
+            const uint8_t command_bar = channel == 0 ? 0 : 2;
+            const uint8_t control_bar = channel == 0 ? 1 : 3;
+            pci_bar_info_t command;
+            pci_bar_info_t control;
+            if (!pci_get_bar_info(controller, command_bar, &command) ||
+                !pci_get_bar_info(controller, control_bar, &control) ||
+                !command.is_io || !control.is_io ||
+                command.size < 8 || control.size < 3 ||
+                command.base > UINT16_MAX - 7U ||
+                control.base > UINT16_MAX - 2U)
+            {
+                serial_log(
+                    SERIAL_LOG_WARN,
+                    "PCI IDE native channel has invalid I/O BARs");
+                continue;
+            }
+
+            channels[channel].io_base = (uint16_t)command.base;
+            channels[channel].control_base =
+                (uint16_t)(control.base + 2U);
+            channels[channel].configured = true;
+
+            serial_log_begin(SERIAL_LOG_INFO);
+            serial_write("PCI IDE native channel ");
+            serial_write_dec(channel);
+            serial_write(" configured at I/O ");
+            serial_write_hex(channels[channel].io_base);
+            serial_write(" control ");
+            serial_write_hex(channels[channel].control_base);
+            serial_log_end();
+        }
+    }
+
+    for (uint32_t channel = 0; channel < 2; channel++)
+    {
+        if (native_channels[channel] && !channels[channel].configured)
+        {
+            serial_log_begin(SERIAL_LOG_WARN);
+            serial_write("PCI IDE native channel ");
+            serial_write_dec(channel);
+            serial_write(" could not be configured");
+            serial_log_end();
+        }
+    }
+
     uint32_t registered = 0;
 
     for (uint32_t channel = 0; channel < 2; channel++)
     {
+        if (!channels[channel].configured)
+            continue;
         for (uint32_t unit = 0; unit < 2; unit++)
         {
             uint32_t index = channel * 2 + unit;
             ata_device_t *device = &devices[index];
-            device->io_base = io_bases[channel];
-            device->control_base = control_bases[channel];
+            device->io_base = channels[channel].io_base;
+            device->control_base = channels[channel].control_base;
+            device->channel_index = (uint8_t)channel;
             device->slave = unit != 0;
             if (!ata_probe(device))
                 continue;
@@ -297,10 +507,20 @@ uint32_t ata_pio_init(void)
                 .writable = true,
                 .context = device,
                 .read = ata_read,
-                .write = ata_write
+                .write = ata_write,
+                .flush = ata_flush
             };
             if (block_register(&block))
+            {
                 registered++;
+                serial_log_begin(SERIAL_LOG_INFO);
+                serial_write("ATA PIO disk ");
+                serial_write(block.name);
+                serial_write(" ready (");
+                serial_write_dec(device->sector_count);
+                serial_write(" sectors)");
+                serial_log_end();
+            }
         }
     }
 

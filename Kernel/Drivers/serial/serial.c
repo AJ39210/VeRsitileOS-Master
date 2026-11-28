@@ -10,6 +10,7 @@
 #define COM1 0x3F8
 #define CONSOLE_HISTORY_SIZE (64 * 1024)
 #define SYSTEMD_LOG_SIZE (32 * 1024)
+#define INSTALL_PROGRESS_STATUS_SIZE 80
 #define CONSOLE_COLOR_DEFAULT 0x00E6EDF3
 #define CONSOLE_COLOR_DEBUG 0x0066D9EF
 #define CONSOLE_COLOR_INFO 0x00FFFF00
@@ -35,6 +36,9 @@ static uint32_t systemd_log_count;
 static bool systemd_log_enabled;
 static bool install_progress_active;
 static uint32_t install_progress_percent;
+static uint64_t install_progress_eta = SERIAL_INSTALL_ETA_UNKNOWN;
+static uint64_t install_progress_last_draw_ms;
+static char install_progress_status[INSTALL_PROGRESS_STATUS_SIZE];
 static bool serial_initialized;
 
 static inline void outb(uint16_t port, uint8_t value)
@@ -284,14 +288,26 @@ static void install_progress_write_percent(uint32_t percent)
         vesa_console_putc(digits[--count]);
 }
 
-static void install_progress_draw(uint32_t percent, const char *error)
+static void install_progress_write_uint64(uint64_t value)
+{
+    char digits[20];
+    uint32_t count = 0;
+    do
+    {
+        digits[count++] = (char)('0' + value % 10);
+        value /= 10;
+    } while (value && count < sizeof(digits));
+
+    while (count)
+        vesa_console_putc(digits[--count]);
+}
+
+static void install_progress_draw(const char *error)
 {
     static const uint32_t half_width = 24;
-    uint32_t filled = percent / 2;
+    uint32_t filled = install_progress_percent / 2;
     uint32_t left_filled = filled < half_width ? filled : half_width;
-    uint32_t right_filled = filled > half_width
-        ? filled - half_width
-        : 0;
+    uint32_t right_filled = filled > half_width ? filled - half_width : 0;
     if (right_filled > half_width)
         right_filled = half_width;
 
@@ -301,11 +317,36 @@ static void install_progress_draw(uint32_t percent, const char *error)
     install_progress_write("Installing please wait\n[");
     for (uint32_t i = 0; i < half_width; i++)
         vesa_console_putc(i < left_filled ? '#' : '_');
-    install_progress_write_percent(percent);
+    install_progress_write_percent(install_progress_percent);
     install_progress_write("%");
     for (uint32_t i = 0; i < half_width; i++)
         vesa_console_putc(i < right_filled ? '#' : '_');
     install_progress_write("]\n");
+    install_progress_write("Estimated time remaining: ");
+    if (install_progress_eta == SERIAL_INSTALL_ETA_UNKNOWN)
+    {
+        install_progress_write("calculating...\n");
+    }
+    else if (!install_progress_eta)
+    {
+        install_progress_write("less than 1 second\n");
+    }
+    else if (install_progress_eta < 60)
+    {
+        install_progress_write("about ");
+        install_progress_write_uint64(install_progress_eta);
+        install_progress_write(" seconds\n");
+    }
+    else
+    {
+        install_progress_write("about ");
+        install_progress_write_uint64(install_progress_eta / 60);
+        install_progress_write(" min ");
+        install_progress_write_uint64(install_progress_eta % 60);
+        install_progress_write(" sec\n");
+    }
+    install_progress_write(install_progress_status);
+    vesa_console_putc('\n');
     if (error)
     {
         install_progress_write("Error: ");
@@ -313,33 +354,60 @@ static void install_progress_draw(uint32_t percent, const char *error)
         vesa_console_putc('\n');
     }
     vesa_console_batch_end();
+    install_progress_last_draw_ms = timer_get_milliseconds();
 }
 
 void serial_install_progress_begin(void)
 {
     install_progress_active = true;
     install_progress_percent = 0;
-    install_progress_draw(0, NULL);
+    install_progress_eta = SERIAL_INSTALL_ETA_UNKNOWN;
+    const char initial_status[] = "Preparing installation...";
+    for (size_t i = 0; i < sizeof(initial_status); i++)
+        install_progress_status[i] = initial_status[i];
+    install_progress_draw(NULL);
 }
 
-void serial_install_progress_update(uint32_t percent)
+void serial_install_progress_update(
+    uint32_t percent,
+    uint64_t estimated_seconds
+)
 {
     if (!install_progress_active)
         return;
     if (percent > 100)
         percent = 100;
-    percent -= percent % 2;
-    if (percent <= install_progress_percent)
+    uint32_t previous_percent = install_progress_percent;
+    if (percent > install_progress_percent)
+        install_progress_percent = percent;
+    install_progress_eta = estimated_seconds;
+
+    uint64_t now = timer_get_milliseconds();
+    if (install_progress_percent == previous_percent &&
+        now - install_progress_last_draw_ms < 1000)
         return;
-    install_progress_percent = percent;
-    install_progress_draw(percent, NULL);
+    install_progress_draw(NULL);
+}
+
+void serial_install_progress_status(const char *status)
+{
+    if (!install_progress_active || !status)
+        return;
+    size_t i = 0;
+    while (i + 1 < sizeof(install_progress_status) && status[i])
+    {
+        install_progress_status[i] = status[i];
+        i++;
+    }
+    install_progress_status[i] = '\0';
+    install_progress_draw(NULL);
 }
 
 void serial_install_progress_error(const char *message)
 {
     if (!install_progress_active)
         return;
-    install_progress_draw(install_progress_percent, message);
+    install_progress_draw(message);
     install_progress_active = false;
 }
 
@@ -347,7 +415,8 @@ void serial_install_progress_complete(void)
 {
     if (!install_progress_active)
         return;
-    serial_install_progress_update(100);
+    serial_install_progress_status("Installation complete.");
+    serial_install_progress_update(100, 0);
     install_progress_active = false;
 }
 
@@ -386,6 +455,14 @@ uint64_t serial_boot_log_read(
         copied += amount;
     }
     return copied;
+}
+
+void serial_boot_log_write(const char *buffer, uint64_t size)
+{
+    if (!buffer && size)
+        return;
+    for (uint64_t i = 0; i < size; i++)
+        console_history_append(buffer[i]);
 }
 
 void serial_write(const char *str)

@@ -96,12 +96,19 @@ typedef struct
     char argument[256];
 } os_spawn_command_t;
 
+typedef enum
+{
+    OS_INSTALL_MODE_LEGACY_BIOS = 1,
+    OS_INSTALL_MODE_EFI = 2
+} os_install_mode_t;
+
 typedef struct
 {
     char device[16];
     char username[32];
     char hostname[64];
     char confirmation[64];
+    uint32_t mode;
 } os_install_request_t;
 
 typedef struct

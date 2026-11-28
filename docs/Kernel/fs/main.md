@@ -9,7 +9,7 @@
 - [procfs](procfs/main.md) — process/kernel runtime information.
 - [sysfs](sysfs/main.md) — system and discovered-device attributes.
 - [FAT32](fat32/main.md) — formatting, mounting, file/directory read-write operations for supported FAT32 volumes.
-- [Installer](installer.md) — interactive disk installation, GPT layout, system copy, and BIOS/UEFI boot setup.
+- [Installer](installer.md) — interactive BIOS/MBR installation with a FAT32 boot partition and ext2 system root.
 - [ISO9660](ISO9660/main.md) — boot-media filesystem used for the root tree.
 - [`mbr.c`](../../../Kernel/fs/mbr.c) — scans disk devices for MBR/GPT partition tables.
 

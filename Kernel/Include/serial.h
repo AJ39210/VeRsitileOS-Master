@@ -5,6 +5,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#define SERIAL_INSTALL_ETA_UNKNOWN UINT64_MAX
+
 typedef enum {
     SERIAL_LOG_DEBUG,
     SERIAL_LOG_INFO,
@@ -22,7 +24,11 @@ void serial_console_replay(void);
 void serial_console_reset_cursor(void);
 void serial_console_set_color(uint32_t color);
 void serial_install_progress_begin(void);
-void serial_install_progress_update(uint32_t percent);
+void serial_install_progress_update(
+    uint32_t percent,
+    uint64_t estimated_seconds
+);
+void serial_install_progress_status(const char *status);
 void serial_install_progress_error(const char *message);
 void serial_install_progress_complete(void);
 void serial_systemd_log_control(bool enabled);
@@ -39,6 +45,7 @@ uint64_t serial_boot_log_read(
     void *buffer,
     uint64_t size
 );
+void serial_boot_log_write(const char *buffer, uint64_t size);
 
 void serial_write_dec(uint64_t value);
 void serial_write_hex(uint64_t value);

@@ -54,7 +54,8 @@ enum syscall_number {
     SYS_MODULE_LOAD = 42,
     SYS_NETWORK_INIT = 43,
     SYS_RTC_READ = 44,
-    SYS_UNLINK = 45
+    SYS_UNLINK = 45,
+    SYS_MAINTENANCE = 46
 };
 
 enum syscall_error {

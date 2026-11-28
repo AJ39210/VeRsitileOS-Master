@@ -68,6 +68,11 @@ uint64_t timer_get_milliseconds(void)
 
 void timer_systemd_watchdog_feed(uint32_t timeout_seconds)
 {
-    watchdog_last_feed_ms = timer_get_milliseconds();
+    timer_systemd_watchdog_heartbeat();
     watchdog_timeout_ms = (uint64_t)timeout_seconds * 1000;
+}
+
+void timer_systemd_watchdog_heartbeat(void)
+{
+    watchdog_last_feed_ms = timer_get_milliseconds();
 }

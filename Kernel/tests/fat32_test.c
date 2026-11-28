@@ -15,6 +15,7 @@
 
 static uint8_t disk[TEST_BYTES];
 static uint64_t failed_write_lba = UINT64_MAX;
+static uint64_t block_read_count;
 static block_device_t test_device = {
     .name = "test0",
     .sector_count = TEST_SECTORS,
@@ -32,6 +33,7 @@ bool block_read(uint32_t index, uint64_t lba, uint32_t count, void *buffer)
     if (index || !buffer || !count || lba >= TEST_SECTORS ||
         count > TEST_SECTORS - lba)
         return false;
+    block_read_count += count;
     memcpy(
         buffer,
         disk + (size_t)lba * BLOCK_SECTOR_SIZE,
@@ -156,10 +158,22 @@ int main(int argc, char **argv)
             "/Long directory name/nested/configuration file.txt",
             true,
             false,
-            &file) < 0 ||
-        fat32_write(&file, payload, payload_size) !=
-            (int64_t)payload_size)
+            &file) < 0)
         return fail("write across multiple clusters");
+    block_read_count = 0;
+    const size_t write_chunk_size = 8192;
+    for (size_t offset = 0; offset < payload_size;
+         offset += write_chunk_size)
+    {
+        size_t amount = payload_size - offset;
+        if (amount > write_chunk_size)
+            amount = write_chunk_size;
+        if (fat32_write(&file, payload + offset, amount) !=
+            (int64_t)amount)
+            return fail("write across multiple clusters");
+    }
+    if (block_read_count > 32768)
+        return fail("write file with linear cluster traversal");
     if (fat32_open(
             &volume,
             "/Long directory name/nested/configuration file.txt",

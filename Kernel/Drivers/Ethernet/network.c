@@ -552,6 +552,33 @@ static void send_arp_reply(const uint8_t destination_mac[6],
         sizeof(arp));
 }
 
+static void log_dhcp_address(void)
+{
+    static const char prefix[] = "Ethernet DHCP address: ";
+    char message[sizeof(prefix) + 16];
+    size_t length = sizeof(prefix) - 1;
+    for (size_t i = 0; i < length; i++)
+        message[i] = prefix[i];
+
+    for (size_t i = 0; i < 4; i++)
+    {
+        uint8_t value = local_address[i];
+        char digits[3];
+        size_t digit_count = 0;
+        do
+        {
+            digits[digit_count++] = (char)('0' + value % 10);
+            value /= 10;
+        } while (value);
+        while (digit_count)
+            message[length++] = digits[--digit_count];
+        if (i < 3)
+            message[length++] = '.';
+    }
+    message[length++] = '\n';
+    serial_boot_log_write(message, length);
+}
+
 static void parse_dhcp(const uint8_t *packet, size_t length)
 {
     if (length < DHCP_OPTIONS_OFFSET || packet[0] != 2 ||
@@ -615,15 +642,7 @@ static void parse_dhcp(const uint8_t *packet, size_t length)
         if (gateway[0] == 0)
             memory_copy(gateway, dhcp_server, 4);
         dhcp_status = DHCP_CONFIGURED;
-        serial_write("Ethernet DHCP address: ");
-        serial_write_dec(local_address[0]);
-        serial_putc('.');
-        serial_write_dec(local_address[1]);
-        serial_putc('.');
-        serial_write_dec(local_address[2]);
-        serial_putc('.');
-        serial_write_dec(local_address[3]);
-        serial_putc('\n');
+        log_dhcp_address();
     }
 }
 

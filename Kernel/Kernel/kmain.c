@@ -33,6 +33,7 @@
 #include "ar5007eg.h"
 #include "vfs.h"
 #include "network.h"
+#include "ahci.h"
 #include "ata_pio.h"
 #include "mbr.h"
 #include "virtio_pci.h"
@@ -489,8 +490,9 @@ void kmain(void)
     }
 
     uint32_t ata_devices = ata_pio_init();
+    uint32_t sata_devices = ahci_init();
     uint32_t partitions = mbr_scan();
-    if (ata_devices)
+    if (ata_devices || sata_devices)
     {
         serial_log_begin(SERIAL_LOG_INFO);
         serial_write_dec(partitions);
@@ -524,6 +526,20 @@ void kmain(void)
         SERIAL_LOG_INFO,
         uefi_boot ? "Initializing UEFI GOP framebuffer"
                   : "Initializing boot framebuffer");
+
+    if (framebuffer)
+    {
+        serial_log_begin(SERIAL_LOG_INFO);
+        serial_write("Active framebuffer mode ");
+        serial_write_dec(framebuffer->width);
+        serial_write("x");
+        serial_write_dec(framebuffer->height);
+        serial_write("x");
+        serial_write_dec(framebuffer->bpp);
+        serial_write(" pitch=");
+        serial_write_dec(framebuffer->pitch);
+        serial_log_end();
+    }
 
     bool framebuffer_ready = uefi_boot
         ? gop_init(framebuffer)

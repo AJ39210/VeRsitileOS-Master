@@ -155,6 +155,45 @@ static void run_external_command(const char *name, const char *argument)
     run_external_path(executable, name, argument);
 }
 
+static void print_available_commands(void)
+{
+    os_directory_request_t request = {
+        .capacity = 8
+    };
+    os_directory_entry_t entries[8];
+    memcpy(request.path, "/bin", sizeof("/bin"));
+    output_text("Commands in /bin:\n");
+
+    bool found_command = false;
+    for (;;)
+    {
+        int64_t count = os_readdir(&request, entries);
+        if (count < 0)
+        {
+            output_text("help: could not read /bin\n");
+            return;
+        }
+
+        for (int64_t i = 0; i < count; i++)
+        {
+            if (entries[i].is_directory)
+                continue;
+            output_text("  ");
+            output_text(entries[i].name);
+            output_text("\n");
+            found_command = true;
+        }
+
+        if (count < (int64_t)(sizeof(entries) / sizeof(entries[0])))
+            break;
+        request.offset += (uint64_t)count;
+        yield();
+    }
+
+    if (!found_command)
+        output_text("  (no commands found)\n");
+}
+
 static bool path_is_current_or_parent(const char *path)
 {
     size_t length = strlen(path);
@@ -194,11 +233,8 @@ static void execute_command(char *line, bool *should_exit)
     }
     else if (strcmp(command, "help") == 0)
     {
-        output_text("Commands: ls [path], cd [path], mkdir path, rmdir path,\n");
-        output_text("          cat path, neofetch, ifconfig, ping IPv4, resolve host,\n");
-        output_text("          lsblk, install, setup, kilo [file], doom [-iwad path],\n");
-        output_text("          vcc source.c [-o program],\n");
-        output_text("          ./program, clear, exit\n");
+        output_text("Shell built-ins: help, clear, exit\n");
+        print_available_commands();
     }
     else if (strcmp(command, "clear") == 0)
     {

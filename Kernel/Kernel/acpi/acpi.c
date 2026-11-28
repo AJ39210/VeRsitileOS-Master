@@ -100,7 +100,7 @@ static acpi_madt_info_t madt_info;
  * virtual addresses.
  *
  * The RSDP itself is NOT passed through this function
- * when using Limine base revision 4.
+ * when using Limine base revision 4 yk?
  */
 static void *phys_to_virt(uint64_t physical)
 {

@@ -10,7 +10,6 @@
 *.symtypes
 *.order
 *.elf
-*.bin
 *.exe
 *.iso
 *.d
@@ -34,3 +33,5 @@
 /iso_root/
 /sysroot/
 /tmp/
+/Kernel/disk.img
+/system/install/rootfs.tar

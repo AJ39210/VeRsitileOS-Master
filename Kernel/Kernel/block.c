@@ -2,9 +2,11 @@
 #include <stdint.h>
 
 #include "block.h"
+#include "timer.h"
 
 static block_device_t devices[BLOCK_DEVICE_LIMIT];
 static uint32_t device_count;
+static uint32_t write_batch_depth[BLOCK_DEVICE_LIMIT];
 
 bool block_register(const block_device_t *device)
 {
@@ -29,6 +31,7 @@ bool block_register(const block_device_t *device)
     devices[device_count].context = device->context;
     devices[device_count].read = device->read;
     devices[device_count].write = device->write;
+    devices[device_count].flush = device->flush;
     device_count++;
     return true;
 }
@@ -70,5 +73,42 @@ bool block_write(
         !device->write || lba >= device->sector_count ||
         count > device->sector_count - lba)
         return false;
-    return device->write(device->context, lba, count, buffer);
+    if (!device->write(device->context, lba, count, buffer))
+        return false;
+    if (write_batch_depth[device_index])
+    {
+        timer_systemd_watchdog_heartbeat();
+        return true;
+    }
+    return block_flush(device_index);
+}
+
+bool block_flush(uint32_t device_index)
+{
+    const block_device_t *device = block_device_get(device_index);
+    if (!device)
+        return false;
+    if (!device->writable || !device->flush)
+        return true;
+    return device->flush(device->context);
+}
+
+bool block_write_batch_begin(uint32_t device_index)
+{
+    const block_device_t *device = block_device_get(device_index);
+    if (!device || !device->writable ||
+        write_batch_depth[device_index] == UINT32_MAX)
+        return false;
+    write_batch_depth[device_index]++;
+    return true;
+}
+
+bool block_write_batch_end(uint32_t device_index)
+{
+    if (device_index >= device_count ||
+        !write_batch_depth[device_index])
+        return false;
+    write_batch_depth[device_index]--;
+    return write_batch_depth[device_index] ||
+        block_flush(device_index);
 }

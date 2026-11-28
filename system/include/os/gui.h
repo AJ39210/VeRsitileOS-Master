@@ -96,13 +96,33 @@ typedef struct
     char argument[256];
 } os_spawn_command_t;
 
+typedef enum
+{
+    OS_INSTALL_MODE_LEGACY_BIOS = 1,
+    OS_INSTALL_MODE_EFI = 2
+} os_install_mode_t;
+
 typedef struct
 {
     char device[16];
     char username[32];
     char hostname[64];
     char confirmation[64];
+    uint32_t mode;
 } os_install_request_t;
+
+typedef enum
+{
+    OS_MAINTENANCE_UPDATE_DISK = 1,
+    OS_MAINTENANCE_REPAIR_BOOTLOADER = 2
+} os_maintenance_operation_t;
+
+typedef struct
+{
+    char root_mount_path[64];
+    char confirmation[96];
+    uint32_t operation;
+} os_maintenance_request_t;
 
 typedef struct
 {
@@ -147,6 +167,7 @@ enum
     OS_SYS_MODULE_LOAD = 42,
     OS_SYS_NETWORK_INIT = 43,
     OS_SYS_RTC_READ = 44,
+    OS_SYS_MAINTENANCE = 46,
     OS_SYS_TIME_MS = 3
 };
 
@@ -424,6 +445,15 @@ static inline int64_t os_install(const os_install_request_t *request)
 {
     return os_syscall1(
         OS_SYS_INSTALL,
+        (uint64_t)(uintptr_t)request);
+}
+
+static inline int64_t os_maintenance(
+    const os_maintenance_request_t *request
+)
+{
+    return os_syscall1(
+        OS_SYS_MAINTENANCE,
         (uint64_t)(uintptr_t)request);
 }
 
