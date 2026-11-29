@@ -20,6 +20,7 @@
 *.su
 *.gcov
 *.gcno
+dev.md
 *.gcda
 *.orig
 *.rej
