@@ -2,20 +2,19 @@
 
 ## Supported Versions
 
-Use this section to tell people about which versions of your project are
-currently being supported with security updates.
+Hey! 
+This is the list of the versions that may recive secuirty updates and patches.
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 5.1.7>  | :white_check_mark: |
-| 5.0.x   | :x:                |
-| 4.0.x   | :x:                |
-| < 4.0   | :x:                |
+
+| Version | Supported          | Notes                                          |
+| ------- | ------------------ | ---------------------------------------------- |
+| 5.1.7   | :white_check_mark: | Version 5.1.7 receives security updates.       |
+| 5.0.7   | :x:                | Version 5.0.7 no longer receives updates.      |
+| < 5.0.7 | :x:                | Versions below 5.0.7 no longer receive updates.|
+
 
 ## Reporting a Vulnerability
 
-Use this section to tell people how to report a vulnerability.
-
-Tell them where to go, how often they can expect to get an update on a
-reported vulnerability, what to expect if the vulnerability is accepted or
-declined, etc.
+Report every vulnerability via the issue pannel plase ! 
+By reporting you improve the OS's security and you can make it better ! 
+i am trying my best to fix bugs and etc so if you mind contributing and helping me it would be great ! thank you !! 
