@@ -147,6 +147,7 @@ enum
     OS_SYS_NETWORK_RESOLVE = 35,
     OS_SYS_CONSOLE_CLEAR = 36,
     OS_SYS_CONSOLE_SET_COLOR = 37,
+    OS_SYS_CHROOT = 59,
     OS_SYS_SYSTEMD_LOG_CONTROL = 38,
     OS_SYS_SYSTEMD_WATCHDOG = 39,
     OS_SYS_DRAW_BATCH = 40,
@@ -259,6 +260,11 @@ static inline int64_t os_console_clear(void)
 static inline int64_t os_console_set_color(uint32_t color)
 {
     return os_syscall1(OS_SYS_CONSOLE_SET_COLOR, color);
+}
+
+static inline int64_t os_chroot(const char *path)
+{
+    return os_syscall1(OS_SYS_CHROOT, (uint64_t)(uintptr_t)path);
 }
 
 static inline int64_t os_systemd_log_control(int enabled)

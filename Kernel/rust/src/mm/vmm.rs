@@ -11,6 +11,7 @@ const PAGE_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 const PAGE_HUGE: u64 = 1 << 7;
 const ENTRY_ADDRESS: u64 = PAGE_MASK;
 const VMM_PAGE_SIZE: u64 = 4096;
+const USER_ADDRESS_LIMIT: u64 = 0x0000_8000_0000_0000;
 pub(super) const VMM_PRESENT: u64 = 1 << 0;
 pub(super) const VMM_WRITABLE: u64 = 1 << 1;
 const VMM_USER: u64 = 1 << 2;
@@ -90,6 +91,49 @@ unsafe fn table_is_empty(table: *mut u64) -> bool {
     true
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn vmm_map_kernel_range_in(
+    address_space: AddressSpace,
+    virtual_address: u64,
+    size: u64,
+    flags: u64,
+) -> bool {
+    if !INITIALIZED || address_space == 0 || size == 0 || flags & VMM_USER != 0 {
+        return false;
+    }
+    let Some(end) = virtual_address.checked_add(size) else {
+        return false;
+    };
+    let Some(aligned_end) = end.checked_add(VMM_PAGE_SIZE - 1) else {
+        return false;
+    };
+    let first_page = virtual_address & !(VMM_PAGE_SIZE - 1);
+    let end_page = aligned_end & !(VMM_PAGE_SIZE - 1);
+    let mut page = first_page;
+    while page < end_page {
+        let physical = vmm_translate_in(KERNEL_ROOT_PHYSICAL, page);
+        if physical == 0 {
+            return false;
+        }
+        let existing = vmm_translate_in(address_space, page);
+        if existing != 0 {
+            if existing & PAGE_MASK != physical & PAGE_MASK
+                || !vmm_protect_page_in(
+                    address_space,
+                    page,
+                    flags & (VMM_WRITABLE | VMM_NO_EXECUTE),
+                )
+            {
+                return false;
+            }
+        } else if !vmm_map_page_in(address_space, page, physical & PAGE_MASK, flags) {
+            return false;
+        }
+        page += VMM_PAGE_SIZE;
+    }
+    true
+}
+
 unsafe fn reclaim_table(parent: *mut u64, index: usize) {
     let entry = parent.add(index).read();
     if entry & VMM_PRESENT == 0 || entry & PAGE_HUGE != 0 {
@@ -156,6 +200,15 @@ pub unsafe extern "C" fn vmm_init() -> bool {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn vmm_kernel_address_space() -> AddressSpace {
+    if INITIALIZED {
+        KERNEL_ROOT_PHYSICAL
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn vmm_create_address_space() -> AddressSpace {
     if !INITIALIZED {
         return 0;
@@ -165,9 +218,6 @@ pub unsafe extern "C" fn vmm_create_address_space() -> AddressSpace {
     if root.is_null() {
         spinlock_unlock_irqrestore(ptr::addr_of_mut!(VMM_LOCK), flags);
         return 0;
-    }
-    for index in 256..512 {
-        root.add(index).write(PML4.add(index).read());
     }
     let physical = table_physical(root);
     spinlock_unlock_irqrestore(ptr::addr_of_mut!(VMM_LOCK), flags);
@@ -219,15 +269,15 @@ unsafe fn clone_user_table(source: *mut u64, destination: *mut u64, level: u8) -
     true
 }
 
-unsafe fn destroy_user_table(table: *mut u64, level: u8) {
+unsafe fn destroy_address_space_table(table: *mut u64, level: u8) {
     for index in 0..512 {
         let entry = table.add(index).read();
-        if entry & VMM_PRESENT == 0 || entry & VMM_USER == 0 {
+        if entry & VMM_PRESENT == 0 {
             continue;
         }
         let physical = entry & PAGE_MASK;
         if level == 1 {
-            if pmm_is_allocated_page(physical) {
+            if entry & VMM_USER != 0 && pmm_is_allocated_page(physical) {
                 pmm_free_page(physical);
             }
             table.add(index).write(0);
@@ -239,7 +289,7 @@ unsafe fn destroy_user_table(table: *mut u64, level: u8) {
         }
         let child = table_pointer(entry);
         if !child.is_null() {
-            destroy_user_table(child, level - 1);
+            destroy_address_space_table(child, level - 1);
             table.add(index).write(0);
             if pmm_is_allocated_page(physical) {
                 pmm_free_page(physical);
@@ -262,11 +312,6 @@ pub unsafe extern "C" fn vmm_clone_address_space(source: AddressSpace) -> Addres
         }
         spinlock_unlock_irqrestore(ptr::addr_of_mut!(VMM_LOCK), flags);
         return 0;
-    }
-    for index in 256..512 {
-        destination_root
-            .add(index)
-            .write(source_root.add(index).read());
     }
     let ok = clone_user_table(source_root, destination_root, 4);
     let destination_physical = table_physical(destination_root);
@@ -294,21 +339,7 @@ pub unsafe extern "C" fn vmm_destroy_address_space(address_space: AddressSpace) 
         spinlock_unlock_irqrestore(ptr::addr_of_mut!(VMM_LOCK), flags);
         return false;
     }
-    for index in 0..256 {
-        let entry = root.add(index).read();
-        if entry & VMM_PRESENT == 0 || entry & VMM_USER == 0 || entry & PAGE_HUGE != 0 {
-            continue;
-        }
-        let physical = entry & PAGE_MASK;
-        let child = table_pointer(entry);
-        if !child.is_null() {
-            destroy_user_table(child, 3);
-            root.add(index).write(0);
-            if pmm_is_allocated_page(physical) {
-                pmm_free_page(physical);
-            }
-        }
-    }
+    destroy_address_space_table(root, 4);
     spinlock_unlock_irqrestore(ptr::addr_of_mut!(VMM_LOCK), flags);
     pmm_free_page(address_space)
 }
@@ -344,6 +375,11 @@ pub unsafe extern "C" fn vmm_map_page_in(
     flags: u64,
 ) -> bool {
     if !INITIALIZED || address_space == 0 || !canonical_address(virtual_address) {
+        return false;
+    }
+    if flags & VMM_USER != 0
+        && (virtual_address < VMM_PAGE_SIZE || virtual_address >= USER_ADDRESS_LIMIT)
+    {
         return false;
     }
     if virtual_address & (VMM_PAGE_SIZE - 1) != 0
@@ -498,6 +534,11 @@ pub unsafe extern "C" fn vmm_protect_page_in(
         || virtual_address & (VMM_PAGE_SIZE - 1) != 0
         || flags & !allowed_flags != 0
         || flags & VMM_NO_EXECUTE != 0 && !paging_nx_supported()
+    {
+        return false;
+    }
+    if flags & VMM_USER != 0
+        && (virtual_address < VMM_PAGE_SIZE || virtual_address >= USER_ADDRESS_LIMIT)
     {
         return false;
     }

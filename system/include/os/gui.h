@@ -1,6 +1,7 @@
 #ifndef VERSITILE_OS_GUI_H
 #define VERSITILE_OS_GUI_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
 
@@ -167,7 +168,21 @@ enum
     OS_SYS_MODULE_LOAD = 42,
     OS_SYS_NETWORK_INIT = 43,
     OS_SYS_RTC_READ = 44,
+    OS_SYS_UNLINK = 45,
     OS_SYS_MAINTENANCE = 46,
+    OS_SYS_GETUID = 47,
+    OS_SYS_GETEUID = 48,
+    OS_SYS_GETGID = 49,
+    OS_SYS_GETEGID = 50,
+    OS_SYS_SETUID = 51,
+    OS_SYS_SETGID = 52,
+    OS_SYS_GETGROUPS = 53,
+    OS_SYS_SETGROUPS = 54,
+    OS_SYS_CHMOD = 55,
+    OS_SYS_CHOWN = 56,
+    OS_SYS_RANDOM_BYTES = 57,
+    OS_SYS_RENAME = 58,
+    OS_SYS_CHROOT = 59,
     OS_SYS_TIME_MS = 3
 };
 
@@ -237,6 +252,77 @@ static inline int64_t os_syscall3(
 static inline int64_t os_time_ms(void)
 {
     return os_syscall0(OS_SYS_TIME_MS);
+}
+
+static inline uint32_t os_getuid(void)
+{
+    return (uint32_t)os_syscall0(OS_SYS_GETUID);
+}
+
+static inline uint32_t os_geteuid(void)
+{
+    return (uint32_t)os_syscall0(OS_SYS_GETEUID);
+}
+
+static inline uint32_t os_getgid(void)
+{
+    return (uint32_t)os_syscall0(OS_SYS_GETGID);
+}
+
+static inline uint32_t os_getegid(void)
+{
+    return (uint32_t)os_syscall0(OS_SYS_GETEGID);
+}
+
+static inline int64_t os_setuid(uint32_t uid)
+{
+    return os_syscall1(OS_SYS_SETUID, uid);
+}
+
+static inline int64_t os_setgid(uint32_t gid)
+{
+    return os_syscall1(OS_SYS_SETGID, gid);
+}
+
+static inline int64_t os_getgroups(uint32_t *groups, uint32_t capacity)
+{
+    return os_syscall2(
+        OS_SYS_GETGROUPS,
+        (uint64_t)(uintptr_t)groups,
+        capacity);
+}
+
+static inline int64_t os_setgroups(const uint32_t *groups, uint32_t count)
+{
+    return os_syscall2(
+        OS_SYS_SETGROUPS,
+        (uint64_t)(uintptr_t)groups,
+        count);
+}
+
+static inline int64_t os_chmod(const char *path, uint32_t mode)
+{
+    return os_syscall2(
+        OS_SYS_CHMOD,
+        (uint64_t)(uintptr_t)path,
+        mode);
+}
+
+static inline int64_t os_chown(const char *path, uint32_t uid, uint32_t gid)
+{
+    return os_syscall3(
+        OS_SYS_CHOWN,
+        (uint64_t)(uintptr_t)path,
+        uid,
+        gid);
+}
+
+static inline int64_t os_random_bytes(void *buffer, uint64_t size)
+{
+    return os_syscall2(
+        OS_SYS_RANDOM_BYTES,
+        (uint64_t)(uintptr_t)buffer,
+        size);
 }
 
 static inline int64_t os_rtc_read(os_rtc_time_t *time)
@@ -421,6 +507,31 @@ static inline int64_t os_mkdir(const char *path)
 static inline int64_t os_rmdir(const char *path)
 {
     return os_syscall1(OS_SYS_RMDIR, (uint64_t)(uintptr_t)path);
+}
+
+static inline int64_t os_unlink(const char *path)
+{
+    return os_syscall1(OS_SYS_UNLINK, (uint64_t)(uintptr_t)path);
+}
+
+static inline int64_t os_rename(
+    const char *old_path,
+    const char *new_path,
+    bool no_replace
+)
+{
+    return os_syscall3(
+        OS_SYS_RENAME,
+        (uint64_t)(uintptr_t)old_path,
+        (uint64_t)(uintptr_t)new_path,
+        no_replace);
+}
+
+static inline int64_t os_chroot(const char *path)
+{
+    return os_syscall1(
+        OS_SYS_CHROOT,
+        (uint64_t)(uintptr_t)path);
 }
 
 static inline int64_t os_isdir(const char *path)

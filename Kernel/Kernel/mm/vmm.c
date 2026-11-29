@@ -11,6 +11,7 @@
 #define PAGE_HUGE  (1ULL << 7)
 
 #define ENTRY_ADDRESS PAGE_MASK
+#define USER_ADDRESS_LIMIT 0x0000800000000000ULL
 
 static uint64_t *pml4;
 static uint64_t kernel_root_physical;
@@ -240,6 +241,11 @@ bool vmm_init(void)
     return true;
 }
 
+vmm_address_space_t vmm_kernel_address_space(void)
+{
+    return initialized ? kernel_root_physical : 0;
+}
+
 vmm_address_space_t vmm_create_address_space(void)
 {
     if (!initialized)
@@ -253,9 +259,6 @@ vmm_address_space_t vmm_create_address_space(void)
         spinlock_unlock_irqrestore(&vmm_lock, lock_flags);
         return 0;
     }
-
-    for (uint64_t i = 256; i < 512; i++)
-        root[i] = pml4[i];
 
     uint64_t physical = table_physical(root);
     spinlock_unlock_irqrestore(&vmm_lock, lock_flags);
@@ -282,6 +285,11 @@ static bool clone_user_table(
 
         if (level == 1)
         {
+            if (entry & VMM_SHARED)
+            {
+                destination[i] = entry;
+                continue;
+            }
             uint64_t physical = pmm_alloc_page();
             if (!physical)
                 return false;
@@ -332,21 +340,22 @@ static bool clone_user_table(
     return true;
 }
 
-static void destroy_user_table(uint64_t *table, uint8_t level)
+static void destroy_address_space_table(uint64_t *table, uint8_t level)
 {
     for (uint64_t i = 0; i < 512; i++)
     {
         uint64_t entry = table[i];
 
-        if (!(entry & VMM_PRESENT) ||
-            !(entry & VMM_USER))
+        if (!(entry & VMM_PRESENT))
             continue;
 
         uint64_t physical = entry & PAGE_MASK;
 
         if (level == 1)
         {
-            if (pmm_is_allocated_page(physical))
+            if ((entry & VMM_USER) &&
+                !(entry & VMM_SHARED) &&
+                pmm_is_allocated_page(physical))
                 pmm_free_page(physical);
             table[i] = 0;
             continue;
@@ -361,7 +370,7 @@ static void destroy_user_table(uint64_t *table, uint8_t level)
         uint64_t *child = table_pointer(entry);
         if (child)
         {
-            destroy_user_table(child, level - 1);
+            destroy_address_space_table(child, level - 1);
             table[i] = 0;
             if (pmm_is_allocated_page(physical))
                 pmm_free_page(physical);
@@ -388,9 +397,6 @@ vmm_address_space_t vmm_clone_address_space(
         spinlock_unlock_irqrestore(&vmm_lock, lock_flags);
         return 0;
     }
-
-    for (uint64_t i = 256; i < 512; i++)
-        destination_root[i] = source_root[i];
 
     bool ok = clone_user_table(source_root, destination_root, 4);
     uint64_t destination_physical =
@@ -424,25 +430,7 @@ bool vmm_destroy_address_space(vmm_address_space_t address_space)
         return false;
     }
 
-    for (uint64_t i = 0; i < 256; i++)
-    {
-        uint64_t entry = root[i];
-
-        if (!(entry & VMM_PRESENT) ||
-            !(entry & VMM_USER) ||
-            (entry & PAGE_HUGE))
-            continue;
-
-        uint64_t physical = entry & PAGE_MASK;
-        uint64_t *child = table_pointer(entry);
-        if (child)
-        {
-            destroy_user_table(child, 3);
-            root[i] = 0;
-            if (pmm_is_allocated_page(physical))
-                pmm_free_page(physical);
-        }
-    }
+    destroy_address_space_table(root, 4);
 
     spinlock_unlock_irqrestore(&vmm_lock, lock_flags);
     return pmm_free_page(address_space);
@@ -489,6 +477,11 @@ bool vmm_map_page_in(
         !canonical_address(virtual_address))
         return false;
 
+    if ((flags & VMM_USER) &&
+        (virtual_address < VMM_PAGE_SIZE ||
+         virtual_address >= USER_ADDRESS_LIMIT))
+        return false;
+
     if ((virtual_address & (VMM_PAGE_SIZE - 1)) ||
         (physical_address & (VMM_PAGE_SIZE - 1)))
         return false;
@@ -503,6 +496,7 @@ bool vmm_map_page_in(
         VMM_WRITE_THROUGH |
         VMM_CACHE_DISABLE |
         VMM_GLOBAL |
+        VMM_SHARED |
         VMM_NO_EXECUTE;
 
     if (flags & ~allowed_flags)
@@ -600,6 +594,54 @@ bool vmm_map_page_in(
     paging_invlpg(virtual_address);
 
     spinlock_unlock_irqrestore(&vmm_lock, lock_flags);
+
+    return true;
+}
+
+bool vmm_map_kernel_range_in(
+    vmm_address_space_t address_space,
+    uint64_t virtual_address,
+    uint64_t size,
+    uint64_t flags
+)
+{
+    if (!initialized || !address_space || !size ||
+        (flags & VMM_USER) ||
+        virtual_address > UINT64_MAX - size)
+        return false;
+
+    uint64_t first_page = virtual_address & ~(VMM_PAGE_SIZE - 1);
+    uint64_t end = virtual_address + size;
+    if (end > UINT64_MAX - (VMM_PAGE_SIZE - 1))
+        return false;
+    uint64_t end_page =
+        (end + VMM_PAGE_SIZE - 1) & ~(VMM_PAGE_SIZE - 1);
+
+    for (uint64_t page = first_page; page < end_page;
+         page += VMM_PAGE_SIZE)
+    {
+        uint64_t physical =
+            vmm_translate_in(kernel_root_physical, page);
+        if (!physical)
+            return false;
+
+        uint64_t existing = vmm_translate_in(address_space, page);
+        if (existing)
+        {
+            if ((existing & PAGE_MASK) != (physical & PAGE_MASK) ||
+                !vmm_protect_page_in(
+                    address_space,
+                    page,
+                    flags & (VMM_WRITABLE | VMM_NO_EXECUTE)))
+                return false;
+        }
+        else if (!vmm_map_page_in(
+                     address_space,
+                     page,
+                     physical & PAGE_MASK,
+                     flags))
+            return false;
+    }
 
     return true;
 }
@@ -722,6 +764,11 @@ bool vmm_protect_page_in(
         (virtual_address & (VMM_PAGE_SIZE - 1)) ||
         (flags & ~allowed_flags) ||
         ((flags & VMM_NO_EXECUTE) && !paging_nx_supported()))
+        return false;
+
+    if ((flags & VMM_USER) &&
+        (virtual_address < VMM_PAGE_SIZE ||
+         virtual_address >= USER_ADDRESS_LIMIT))
         return false;
 
     uint64_t lock_flags = spinlock_lock_irqsave(&vmm_lock);

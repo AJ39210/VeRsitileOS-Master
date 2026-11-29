@@ -1202,10 +1202,82 @@ bool ext2_is_directory(ext2_volume_t *volume, const char *path)
         EXT2_MODE_DIRECTORY;
 }
 
+static uint32_t ext2_inode_uid(const ext2_volume_t *volume, const uint8_t *inode)
+{
+    uint32_t uid = read_le16(inode + 2);
+    if (volume->inode_size >= 124)
+        uid |= (uint32_t)read_le16(inode + 120) << 16;
+    return uid;
+}
+
+static uint32_t ext2_inode_gid(const ext2_volume_t *volume, const uint8_t *inode)
+{
+    uint32_t gid = read_le16(inode + 24);
+    if (volume->inode_size >= 126)
+        gid |= (uint32_t)read_le16(inode + 122) << 16;
+    return gid;
+}
+
+bool ext2_stat(ext2_volume_t *volume, const char *path, ext2_stat_t *info)
+{
+    uint8_t inode[EXT2_INODE_MAX_SIZE];
+    if (!volume || !info ||
+        !ext2_resolve_path(volume, path, NULL, inode))
+        return false;
+    uint16_t mode = read_le16(inode);
+    *info = (ext2_stat_t) {
+        .mode = mode,
+        .uid = ext2_inode_uid(volume, inode),
+        .gid = ext2_inode_gid(volume, inode),
+        .is_directory = (mode & EXT2_MODE_TYPE_MASK) == EXT2_MODE_DIRECTORY
+    };
+    return true;
+}
+
+int64_t ext2_chmod(ext2_volume_t *volume, const char *path, uint32_t mode)
+{
+    uint32_t inode_number;
+    uint8_t inode[EXT2_INODE_MAX_SIZE];
+    if (!volume || !volume->mounted || !volume->writable ||
+        !ext2_resolve_path(volume, path, &inode_number, inode))
+        return -SYSCALL_ENOENT;
+    write_le16(inode, (uint16_t)((read_le16(inode) & 0xF000U) |
+        (mode & 07777U)));
+    return ext2_write_inode(volume, inode_number, inode)
+        ? 0
+        : -SYSCALL_EIO;
+}
+
+int64_t ext2_chown(
+    ext2_volume_t *volume,
+    const char *path,
+    uint32_t uid,
+    uint32_t gid
+)
+{
+    uint32_t inode_number;
+    uint8_t inode[EXT2_INODE_MAX_SIZE];
+    if (!volume || !volume->mounted || !volume->writable ||
+        !ext2_resolve_path(volume, path, &inode_number, inode))
+        return -SYSCALL_ENOENT;
+    write_le16(inode + 2, (uint16_t)uid);
+    write_le16(inode + 24, (uint16_t)gid);
+    if (volume->inode_size >= 124)
+        write_le16(inode + 120, (uint16_t)(uid >> 16));
+    if (volume->inode_size >= 126)
+        write_le16(inode + 122, (uint16_t)(gid >> 16));
+    write_le16(inode, (uint16_t)(read_le16(inode) & ~06000U));
+    return ext2_write_inode(volume, inode_number, inode)
+        ? 0
+        : -SYSCALL_EIO;
+}
+
 static int64_t ext2_create_regular(
     ext2_volume_t *volume,
     const char *path,
-    uint32_t *new_inode
+    uint32_t *new_inode,
+    uint32_t uid,
+    uint32_t gid
 )
 {
     uint32_t parent_number;
@@ -1228,6 +1300,13 @@ static int64_t ext2_create_regular(
     uint8_t inode[EXT2_INODE_MAX_SIZE];
     bytes_zero(inode, volume->inode_size);
     write_le16(inode, EXT2_MODE_REGULAR | 0644);
+    write_le16(inode + 2, (uint16_t)uid);
+    write_le16(inode + 24, (uint16_t)gid);
+    if (volume->inode_size >= 126)
+    {
+        write_le16(inode + 120, (uint16_t)(uid >> 16));
+        write_le16(inode + 122, (uint16_t)(gid >> 16));
+    }
     write_le16(inode + 26, 1);
     if (!ext2_write_inode(volume, inode_number, inode) ||
         !ext2_directory_insert(
@@ -1249,6 +1328,19 @@ int64_t ext2_open(
     ext2_file_t *file
 )
 {
+    return ext2_open_as(volume, path, create, truncate, file, 0, 0);
+}
+
+int64_t ext2_open_as(
+    ext2_volume_t *volume,
+    const char *path,
+    bool create,
+    bool truncate,
+    ext2_file_t *file,
+    uint32_t uid,
+    uint32_t gid
+)
+{
     if (!volume || !volume->mounted || !path || !file)
         return -SYSCALL_EINVAL;
     uint8_t inode[EXT2_INODE_MAX_SIZE];
@@ -1258,7 +1350,7 @@ int64_t ext2_open(
         if (!create)
             return -SYSCALL_ENOENT;
         int64_t result = ext2_create_regular(
-            volume, path, &inode_number);
+            volume, path, &inode_number, uid, gid);
         if (result < 0)
             return result;
         if (!ext2_read_inode(volume, inode_number, inode))
@@ -1417,6 +1509,16 @@ int64_t ext2_write(ext2_file_t *file, const void *buffer, uint64_t size)
 
 int64_t ext2_mkdir(ext2_volume_t *volume, const char *path)
 {
+    return ext2_mkdir_as(volume, path, 0, 0);
+}
+
+int64_t ext2_mkdir_as(
+    ext2_volume_t *volume,
+    const char *path,
+    uint32_t uid,
+    uint32_t gid
+)
+{
     if (!volume || !volume->mounted || !volume->writable || !path)
         return -SYSCALL_EINVAL;
     uint32_t parent_number;
@@ -1446,6 +1548,13 @@ int64_t ext2_mkdir(ext2_volume_t *volume, const char *path)
     uint8_t inode[EXT2_INODE_MAX_SIZE];
     bytes_zero(inode, volume->inode_size);
     write_le16(inode, EXT2_MODE_DIRECTORY | 0755);
+    write_le16(inode + 2, (uint16_t)uid);
+    write_le16(inode + 24, (uint16_t)gid);
+    if (volume->inode_size >= 126)
+    {
+        write_le16(inode + 120, (uint16_t)(uid >> 16));
+        write_le16(inode + 122, (uint16_t)(gid >> 16));
+    }
     write_le32(inode + 4, volume->block_size);
     write_le32(inode + 28, volume->block_size / 512);
     write_le16(inode + 26, 2);
@@ -1543,6 +1652,98 @@ static bool ext2_directory_remove(
             return false;
     }
     return false;
+}
+
+int64_t ext2_rename(
+    ext2_volume_t *volume,
+    const char *old_path,
+    const char *new_path
+)
+{
+    if (!volume || !volume->mounted || !volume->writable ||
+        !old_path || !new_path)
+        return -SYSCALL_EINVAL;
+    uint32_t old_parent_number;
+    uint32_t new_parent_number;
+    uint32_t target_inode;
+    uint8_t old_parent[EXT2_INODE_MAX_SIZE];
+    uint8_t new_parent[EXT2_INODE_MAX_SIZE];
+    char old_name[EXT2_NAME_MAX + 1];
+    char new_name[EXT2_NAME_MAX + 1];
+    if (!ext2_parent_and_name(
+            volume, old_path, &old_parent_number, old_parent, old_name))
+        return -SYSCALL_ENOENT;
+    if (!ext2_parent_and_name(
+            volume, new_path, &new_parent_number, new_parent, new_name))
+        return -SYSCALL_ENOENT;
+    size_t old_name_length = 0;
+    while (old_name[old_name_length])
+        old_name_length++;
+    size_t new_name_length = 0;
+    while (new_name[new_name_length])
+        new_name_length++;
+    if (!ext2_directory_find(
+            volume,
+            old_parent_number,
+            old_name,
+            old_name_length,
+            &target_inode,
+            NULL))
+        return -SYSCALL_ENOENT;
+    uint8_t target[EXT2_INODE_MAX_SIZE];
+    if (!ext2_read_inode(volume, target_inode, target))
+        return -SYSCALL_EIO;
+    if ((read_le16(target) & EXT2_MODE_TYPE_MASK) != EXT2_MODE_REGULAR)
+        return -SYSCALL_EISDIR;
+    uint32_t existing;
+    if (ext2_directory_find(
+            volume,
+            new_parent_number,
+            new_name,
+            new_name_length,
+            &existing,
+            NULL))
+        return -SYSCALL_EEXIST;
+    if (!ext2_directory_insert(
+            volume,
+            new_parent_number,
+            new_parent,
+            target_inode,
+            new_name,
+            EXT2_DIR_TYPE_REGULAR))
+        return -SYSCALL_EIO;
+    if (old_parent_number == new_parent_number)
+    {
+        if (!ext2_read_inode(volume, old_parent_number, old_parent))
+        {
+            (void)ext2_directory_remove(
+                volume, new_parent_number, new_parent,
+                target_inode, new_name);
+            return -SYSCALL_EIO;
+        }
+    }
+    if (!ext2_directory_remove(
+            volume,
+            old_parent_number,
+            old_parent,
+            target_inode,
+            old_name))
+    {
+        if (old_parent_number != new_parent_number)
+            (void)ext2_directory_remove(
+                volume, new_parent_number, new_parent,
+                target_inode, new_name);
+        else
+        {
+            uint8_t refreshed[EXT2_INODE_MAX_SIZE];
+            if (ext2_read_inode(volume, new_parent_number, refreshed))
+                (void)ext2_directory_remove(
+                    volume, new_parent_number, refreshed,
+                    target_inode, new_name);
+        }
+        return -SYSCALL_EIO;
+    }
+    return 0;
 }
 
 int64_t ext2_unlink(ext2_volume_t *volume, const char *path)

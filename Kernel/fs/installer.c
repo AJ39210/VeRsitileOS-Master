@@ -641,10 +641,11 @@ static bool extract_rootfs_archive(const char *root_mount_path)
             break;
         }
 
+        uint64_t file_mode = tar_octal_value(header + 100, 8);
         uint64_t file_size = tar_octal_value(header + 124, 12);
         uint8_t type = header[156];
         char relative_path[256];
-        if (file_size == UINT64_MAX ||
+        if (file_mode == UINT64_MAX || file_size == UINT64_MAX ||
             (type != '\0' && type != '0' && type != '5') ||
             (type == '5' && file_size != 0) ||
             !archive_entry_path(header, relative_path))
@@ -691,6 +692,14 @@ static bool extract_rootfs_archive(const char *root_mount_path)
                 {
                     log_install_path_error(
                         "could not create rootfs directory",
+                        destination_path,
+                        archive.offset);
+                    break;
+                }
+                if (vfs_chmod(destination_path, (uint32_t)(file_mode & 0777U)) < 0)
+                {
+                    log_install_path_error(
+                        "could not set rootfs directory permissions",
                         destination_path,
                         archive.offset);
                     break;
@@ -775,6 +784,14 @@ static bool extract_rootfs_archive(const char *root_mount_path)
                 vfs_close_file(&destination);
                 if (!file_success)
                     break;
+                if (vfs_chmod(destination_path, (uint32_t)(file_mode & 0777U)) < 0)
+                {
+                    log_install_path_error(
+                        "could not set rootfs file permissions",
+                        destination_path,
+                        archive.offset);
+                    break;
+                }
                 if (!archive_skip(&archive, padding))
                 {
                     log_install_path_error(

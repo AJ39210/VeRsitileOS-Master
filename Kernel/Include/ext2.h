@@ -48,6 +48,14 @@ typedef struct
 
 typedef struct
 {
+    uint32_t mode;
+    uint32_t uid;
+    uint32_t gid;
+    bool is_directory;
+} ext2_stat_t;
+
+typedef struct
+{
     ext2_volume_t *volume;
     uint32_t inode;
     uint64_t size;
@@ -77,12 +85,29 @@ bool ext2_path_matches(
     const char **relative_path
 );
 bool ext2_is_directory(ext2_volume_t *volume, const char *path);
+bool ext2_stat(ext2_volume_t *volume, const char *path, ext2_stat_t *info);
+int64_t ext2_chmod(ext2_volume_t *volume, const char *path, uint32_t mode);
+int64_t ext2_chown(
+    ext2_volume_t *volume,
+    const char *path,
+    uint32_t uid,
+    uint32_t gid
+);
 int64_t ext2_open(
     ext2_volume_t *volume,
     const char *path,
     bool create,
     bool truncate,
     ext2_file_t *file
+);
+int64_t ext2_open_as(
+    ext2_volume_t *volume,
+    const char *path,
+    bool create,
+    bool truncate,
+    ext2_file_t *file,
+    uint32_t uid,
+    uint32_t gid
 );
 int64_t ext2_read(ext2_file_t *file, void *buffer, uint64_t size);
 int64_t ext2_write(ext2_file_t *file, const void *buffer, uint64_t size);
@@ -96,7 +121,18 @@ int64_t ext2_list(
     uint64_t capacity
 );
 int64_t ext2_mkdir(ext2_volume_t *volume, const char *path);
+int64_t ext2_mkdir_as(
+    ext2_volume_t *volume,
+    const char *path,
+    uint32_t uid,
+    uint32_t gid
+);
 int64_t ext2_rmdir(ext2_volume_t *volume, const char *path);
 int64_t ext2_unlink(ext2_volume_t *volume, const char *path);
+int64_t ext2_rename(
+    ext2_volume_t *volume,
+    const char *old_path,
+    const char *new_path
+);
 
 #endif

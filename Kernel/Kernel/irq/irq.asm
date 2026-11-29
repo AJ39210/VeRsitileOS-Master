@@ -4,6 +4,7 @@ DEFAULT REL
 SECTION .text
 
 EXTERN irq_dispatch
+EXTERN task_user_address_space
 GLOBAL irq_resume_frame
 
 %macro IRQ_STUB 1
@@ -73,8 +74,16 @@ irq_resume_frame:
 irq_restore_frame:
     test byte [rsp + 144], 3
     jz .kernel_segments
-    mov ax, 0x1B
-    jmp .load_segments
+    mov r12, rsp
+    and rsp, -16
+    call task_user_address_space
+    mov rsp, r12
+    test rax, rax
+    jz .halt
+    mov rsi, rax
+    mov rdi, rsp
+    mov rax, 0xFFFFFF0000002000
+    jmp rax
 
 .kernel_segments:
     mov ax, 0x10
@@ -104,5 +113,10 @@ irq_restore_frame:
     add rsp, 16
 
     iretq
+
+.halt:
+    cli
+    hlt
+    jmp .halt
 
 SECTION .note.GNU-stack noalloc noexec nowrite progbits

@@ -4,6 +4,7 @@ DEFAULT REL
 SECTION .text
 
 EXTERN syscall_dispatch
+EXTERN task_user_address_space
 GLOBAL syscall_stub
 
 syscall_stub:
@@ -35,8 +36,16 @@ syscall_stub:
 
     test byte [rsp + 144], 3
     jz .kernel_segments
-    mov ax, 0x1B
-    jmp .load_segments
+    mov r12, rsp
+    and rsp, -16
+    call task_user_address_space
+    mov rsp, r12
+    test rax, rax
+    jz .halt
+    mov rsi, rax
+    mov rdi, rsp
+    mov rax, 0xFFFFFF0000002000
+    jmp rax
 
 .kernel_segments:
     mov ax, 0x10
@@ -63,5 +72,10 @@ syscall_stub:
 
     add rsp, 16
     iretq
+
+.halt:
+    cli
+    hlt
+    jmp .halt
 
 SECTION .note.GNU-stack noalloc noexec nowrite progbits

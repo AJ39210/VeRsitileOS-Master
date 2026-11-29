@@ -1,6 +1,6 @@
 Official VeRsitileOS contribute file
 
-Owner :PS (Aj)
+Owner : PS (Aj)
 
 List Of Contributers: 
 

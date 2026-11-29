@@ -13,12 +13,14 @@
 #define VMM_WRITE_THROUGH   (1ULL << 3)
 #define VMM_CACHE_DISABLE   (1ULL << 4)
 #define VMM_GLOBAL          (1ULL << 8)
+#define VMM_SHARED          (1ULL << 9)
 #define VMM_NO_EXECUTE      (1ULL << 63)
 
 typedef uint64_t vmm_address_space_t;
 
 bool vmm_init(void);
 
+vmm_address_space_t vmm_kernel_address_space(void);
 vmm_address_space_t vmm_create_address_space(void);
 vmm_address_space_t vmm_clone_address_space(vmm_address_space_t source);
 bool vmm_destroy_address_space(vmm_address_space_t address_space);
@@ -35,6 +37,12 @@ bool vmm_map_page_in(
     vmm_address_space_t address_space,
     uint64_t virtual_address,
     uint64_t physical_address,
+    uint64_t flags
+);
+bool vmm_map_kernel_range_in(
+    vmm_address_space_t address_space,
+    uint64_t virtual_address,
+    uint64_t size,
     uint64_t flags
 );
 

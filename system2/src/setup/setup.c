@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <os/gui.h>
+#include "../auth.h"
 
 #define USERNAME_SIZE 32
 #define HOSTNAME_SIZE 64
@@ -15,6 +16,14 @@ static void write_text(const char *text)
 {
     if (text)
         (void)write(STDOUT_FILENO, text, strlen(text));
+}
+
+static bool setup_error(const char *message)
+{
+    write_text("setup: ");
+    write_text(message);
+    write_text("\n");
+    return false;
 }
 
 static bool read_value(
@@ -75,9 +84,79 @@ static bool read_value(
     return !overflow_count && length > 0;
 }
 
+static bool read_secret(
+    const char *prompt,
+    char *value,
+    size_t capacity
+)
+{
+    write_text(prompt);
+    if (!value || capacity < 2)
+        return false;
+    size_t length = 0;
+    size_t overflow_count = 0;
+    for (;;)
+    {
+        char character;
+        ssize_t result = read(STDIN_FILENO, &character, 1);
+        if (result < 0 && errno == EAGAIN)
+        {
+            yield();
+            continue;
+        }
+        if (result <= 0)
+            return false;
+        if (character == '\r' || character == '\n')
+        {
+            write_text("\n");
+            break;
+        }
+        if (character == '\b' || character == 127)
+        {
+            if (overflow_count)
+                overflow_count--;
+            else if (length)
+                value[--length] = '\0';
+            continue;
+        }
+        if (character < 32 || character > 126)
+            continue;
+        if (length + 1 >= capacity)
+        {
+            if (overflow_count != (size_t)-1)
+                overflow_count++;
+            continue;
+        }
+        value[length++] = character;
+        value[length] = '\0';
+    }
+    value[length] = '\0';
+    if (overflow_count || length < 8)
+    {
+        memset(value, 0, capacity);
+        return false;
+    }
+    return true;
+}
+
+static bool confirm_password(char password[AUTH_PASSWORD_MAX + 1])
+{
+    char confirmation[AUTH_PASSWORD_MAX + 1] = {0};
+    bool read_ok = read_secret(
+        "Confirm password: ", confirmation, sizeof(confirmation));
+    bool matches = read_ok && strcmp(password, confirmation) == 0;
+    memset(confirmation, 0, sizeof(confirmation));
+    if (!matches)
+    {
+        memset(password, 0, AUTH_PASSWORD_MAX + 1);
+        write_text("setup: passwords did not match or were too short\n");
+    }
+    return matches;
+}
+
 static bool valid_username(const char *value)
 {
-    if (!*value)
+    if (!*value || strcmp(value, "root") == 0)
         return false;
     for (size_t i = 0; value[i]; i++)
     {
@@ -213,7 +292,9 @@ static bool write_settings(
     const char *hostname,
     const char *username,
     const char *domain,
-    const char *desktop
+    const char *desktop,
+    const char *user_password,
+    const char *root_password
 )
 {
     char user_path[DESKTOP_SIZE];
@@ -240,37 +321,128 @@ static bool write_settings(
         home_path_length <= 0 ||
         (size_t)home_path_length >= sizeof(home_path) ||
         user_contents_length <= 0 ||
-        (size_t)user_contents_length >= sizeof(user_contents) ||
-        !ensure_directory("/etc") ||
+        (size_t)user_contents_length >= sizeof(user_contents))
+        return setup_error("could not prepare account settings paths");
+    if (!ensure_directory("/etc") ||
         !ensure_directory("/etc/system") ||
         !ensure_directory("/etc/system/users") ||
         !ensure_directory("/home") ||
         !ensure_directory(home_path))
-        return false;
+        return setup_error("could not create required settings directories");
 
     char line[DESKTOP_SIZE];
     int line_length = snprintf(line, sizeof(line), "%s\n", hostname);
-    if (line_length <= 0 || (size_t)line_length >= sizeof(line) ||
-        !write_config("/etc/system/host", line))
-        return false;
+    if (line_length <= 0 || (size_t)line_length >= sizeof(line))
+        return setup_error("hostname setting is too long");
+    if (!write_config("/etc/system/host", line))
+        return setup_error("could not write /etc/system/host");
     line_length = snprintf(line, sizeof(line), "%s\n", desktop);
-    if (line_length <= 0 || (size_t)line_length >= sizeof(line) ||
-        !write_config("/etc/system/desktop", line))
-        return false;
+    if (line_length <= 0 || (size_t)line_length >= sizeof(line))
+        return setup_error("desktop setting is too long");
+    if (!write_config("/etc/system/desktop", line))
+        return setup_error("could not write /etc/system/desktop");
+    if (!auth_ensure_root(root_password))
+        return setup_error("could not create the root account or password");
+    if (os_chmod("/root", 0700) < 0 ||
+        os_chown(home_path, 1000, 1000) < 0 ||
+        os_chmod(home_path, 0700) < 0)
+        return setup_error("could not secure the account home directories");
+    auth_user_t existing_user;
+    if (auth_find_user(username, &existing_user))
+    {
+        if (existing_user.uid != 1000 || existing_user.gid != 1000 ||
+            strcmp(existing_user.home, home_path) != 0 ||
+            !auth_set_password(username, user_password))
+            return setup_error("could not update the regular account");
+    }
+    else if (!auth_add_user(
+                 username, 1000, 1000, home_path, "/bin/sh", user_password))
+        return setup_error("could not create the regular account");
+    if (!auth_add_group_member("sudo", 27, username))
+        return setup_error("could not add the account to the sudo group");
+    if (os_chmod("/sbin/sudo", 04755) < 0 ||
+        os_chmod("/sbin/su", 04755) < 0 ||
+        os_chmod("/sbin/passwd", 04755) < 0)
+        return setup_error("could not enable the privileged account tools");
     line_length = snprintf(line, sizeof(line), "%s\n", domain);
-    if (line_length <= 0 || (size_t)line_length >= sizeof(line) ||
-        !write_config("/etc/system/domain", line) ||
-        !write_config(user_path, user_contents))
-        return false;
+    if (line_length <= 0 || (size_t)line_length >= sizeof(line))
+        return setup_error("domain setting is too long");
+    if (!write_config(user_path, user_contents))
+        return setup_error("could not write the user settings file");
+    if (!write_config("/etc/system/domain", line))
+        return setup_error("could not write /etc/system/domain");
     return true;
+}
+
+static bool setup_is_complete(void)
+{
+    FILE *file = fopen("/etc/system/domain", "rb");
+    if (!file)
+        return false;
+    if (fclose(file) != 0)
+        return false;
+    auth_user_t root;
+    return auth_find_user("root", &root) &&
+        auth_has_password("root");
+}
+
+static int add_user_again(void)
+{
+    char username[USERNAME_SIZE] = {0};
+    char password[AUTH_PASSWORD_MAX + 1] = {0};
+    uint32_t uid;
+    uint32_t gid;
+    char home_path[DESKTOP_SIZE];
+    write_text("Installed account setup\n");
+    if (!auth_next_ids(&uid, &gid))
+    {
+        write_text("setup: could not allocate a new user and group ID\n");
+        return 1;
+    }
+    if (!read_value("Username: ", username, sizeof(username)) ||
+        !valid_username(username) ||
+        auth_find_user(username, &(auth_user_t){0}))
+    {
+        write_text("setup: invalid or already existing username\n");
+        return 1;
+    }
+    if (!read_secret("Password (at least 8 characters): ",
+                     password, sizeof(password)) ||
+        !confirm_password(password))
+        return 1;
+    int length = snprintf(home_path, sizeof(home_path), "/home/%s", username);
+    if (length <= 0 || (size_t)length >= sizeof(home_path) ||
+        !ensure_directory(home_path) ||
+        os_chown(home_path, uid, gid) < 0 ||
+        os_chmod(home_path, 0700) < 0 ||
+        !auth_add_user(
+            username, uid, gid, home_path, "/bin/sh", password))
+    {
+        memset(password, 0, sizeof(password));
+        write_text("setup: failed to create the account or home directory\n");
+        return 1;
+    }
+    memset(password, 0, sizeof(password));
+    write_text("setup: account added successfully\n");
+    return 0;
 }
 
 int main(void)
 {
+    if (!auth_recover_databases())
+    {
+        write_text("setup: could not recover account databases\n");
+        return 1;
+    }
+    if (setup_is_complete())
+        return add_user_again();
+
     char hostname[HOSTNAME_SIZE] = {0};
     char username[USERNAME_SIZE] = {0};
     char domain[DOMAIN_SIZE] = {0};
     char desktop[DESKTOP_SIZE] = {0};
+    char user_password[AUTH_PASSWORD_MAX + 1] = {0};
+    char root_password[AUTH_PASSWORD_MAX + 1] = {0};
 
     write_text("VeRsitileOS first-time setup\n");
     if (!read_value("Computer name: ", hostname, sizeof(hostname)) ||
@@ -285,6 +457,14 @@ int main(void)
         write_text("setup: invalid username; use letters, numbers, _ or -\n");
         return 1;
     }
+    if (!read_secret("User password (at least 8 characters): ",
+                     user_password, sizeof(user_password)) ||
+        !confirm_password(user_password))
+        return 1;
+    if (!read_secret("Root password (at least 8 characters): ",
+                     root_password, sizeof(root_password)) ||
+        !confirm_password(root_password))
+        return 1;
     if (!read_value("Local domain (.dom will be added if omitted): ",
                     domain, sizeof(domain)) ||
         !normalize_domain(domain))
@@ -299,31 +479,24 @@ int main(void)
     }
 
     write_text("Please wait while we write everything to your operating system...\n");
-    if (!write_settings(hostname, username, domain, desktop))
+    if (!write_settings(
+            hostname,
+            username,
+            domain,
+            desktop,
+            user_password,
+            root_password))
     {
-        write_text("setup: failed to write system settings or create the home directory\n");
+        memset(user_password, 0, sizeof(user_password));
+        memset(root_password, 0, sizeof(root_password));
+        write_text("setup: settings are incomplete; fix the reported error and rerun setup\n");
         return 1;
     }
+    memset(user_password, 0, sizeof(user_password));
+    memset(root_password, 0, sizeof(root_password));
 
     write_text("Setup finished. Desktop: ");
     write_text(desktop);
-    write_text("\nWould you like to uninstall the setup command? [y/N]: ");
-    char answer[8] = {0};
-    if (!read_value("", answer, sizeof(answer)))
-    {
-        write_text("setup: setup is complete; command was left installed\n");
-        return 0;
-    }
-    if (answer[0] == 'y' || answer[0] == 'Y')
-    {
-        if (unlink("/bin/setup") != 0)
-        {
-            write_text("setup: could not remove /bin/setup\n");
-            return 1;
-        }
-        write_text("Setup complete. /bin/setup has been removed.\n");
-        return 0;
-    }
-    write_text("Setup complete. You can run setup again to change these settings.\n");
+    write_text("\nSetup complete. Run setup again as root to add another user.\n");
     return 0;
 }

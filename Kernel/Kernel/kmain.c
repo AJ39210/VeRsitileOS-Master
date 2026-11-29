@@ -6,6 +6,7 @@
 
 #include "serial.h"
 #include "mm.h"
+#include "kpti.h"
 #include "pmm.h"
 #include "test.h"
 
@@ -82,6 +83,13 @@ __attribute__((used, section(".limine_requests")))
 static volatile struct limine_firmware_type_request firmware_type_request = {
     .id = LIMINE_FIRMWARE_TYPE_REQUEST_ID,
     .revision = 0
+};
+
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_entropy_request entropy_request = {
+    .id = LIMINE_ENTROPY_REQUEST_ID,
+    .revision = 0,
+    .value_count = 7
 };
 
 static struct limine_internal_module initramfs_module = {
@@ -406,8 +414,30 @@ void kmain(void)
         );
     }
 
+    bool random_seeded = false;
+    if (entropy_request.response &&
+        entropy_request.response->values &&
+        entropy_request.response->value_count >= 7)
+    {
+        random_seeded = syscall_random_seed(
+            entropy_request.response->values,
+            entropy_request.response->value_count);
+    }
+    serial_log(
+        random_seeded ? SERIAL_LOG_INFO : SERIAL_LOG_WARN,
+        random_seeded
+            ? "Seeded kernel random generator from Limine entropy"
+            : "Limine entropy unavailable; random bytes require RDRAND");
+
     /* Install the ring-3 syscall gate and mount the filesystem tree. */
     syscall_init();
+    if (!kpti_init()) {
+        serial_log(
+            SERIAL_LOG_ERROR,
+            "Kernel/user page-table isolation initialization FAILED"
+        );
+        halt_forever();
+    }
 
     struct limine_module_response *module_response =
         module_request.response;

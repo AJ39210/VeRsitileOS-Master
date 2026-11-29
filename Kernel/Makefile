@@ -84,10 +84,10 @@ MODULE_INSTALLS = \
 -include $(MODULE_OBJECTS:.o=.d)
 KERNEL_CONFIG_STAMP = $(BUILD)/kernel-config.stamp
 KERNEL_CONFIG_SIGNATURE_FILE = $(BUILD)/kernel-config.signature
-CONFIG_SIGNATURE = $(shell sed '/^[[:space:]]*DRIVER_ENABLE_/d' config.cfg | cksum)
+CONFIG_SIGNATURE = $(shell sed '/^[[:space:]]*DRIVER_ENABLE_/d' config.cfg | cksum) MM_IMPLEMENTATION=$(MM_IMPLEMENTATION)
 ACTIVE_CONFIG_SIGNATURE = $(shell cat $(KERNEL_CONFIG_SIGNATURE_FILE) 2>/dev/null)
 
-.PHONY: all kernel modules module-signing-key libc graphics-libs libx doom rootfs iso run run-debug run-disk cfg clean clr help test-block test-ext2 test-gpt test-fat32 test-installer test-rtl810x test-ar5007eg test-libx
+.PHONY: all kernel modules module-signing-key libc graphics-libs libx doom rootfs iso run run-debug run-disk cfg clean clr help test-block test-ext2 test-gpt test-fat32 test-installer test-rtl810x test-ar5007eg test-libx test-auth
 .PHONY: FORCE_CONFIG_SIGNATURE
 
 HOST_CC ?= gcc
@@ -344,9 +344,9 @@ endif
 
 doom: $(USER_DOOM)
 
-rootfs: kernel modules $(SYSTEM2_TERMINAL) $(SYSTEM2_INIT) \
+rootfs: kernel modules $(SYSTEM2_TERMINAL) $(SYSTEM2_SH) $(SYSTEM2_INIT) \
 	$(SYSTEM2_COMMANDS) $(SYSTEM2_KILO) $(SYSTEM2_VCC) $(SYSTEM2_DOOM) \
-	$(SYSTEM2_SETUP) $(SYSTEM_LIBC) graphics-libs libx
+	$(SYSTEM2_ADMIN_COMMANDS) $(SYSTEM2_SETUP) $(SYSTEM_LIBC) graphics-libs libx
 	mkdir -p $(SYSTEM2_ROOT)/boot/limine \
 		$(SYSTEM2_ROOT)/usr/share/doom \
 		$(SYSTEM2_ROOT)/etc/system/users \
@@ -371,6 +371,15 @@ test-ext2:
 		-o $(BUILD)/tests/ext2_test
 	$(BUILD)/tests/ext2_test $(BUILD)/tests/ext2.img
 	e2fsck -fn $(BUILD)/tests/ext2.img
+
+test-auth:
+	mkdir -p $(BUILD)/tests
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -DAUTH_CRYPTO_ONLY \
+		-I $(ROOT)/system/include \
+		$(ROOT)/system2/tests/auth_crypto_test.c \
+		$(ROOT)/system2/src/auth.c \
+		-o $(BUILD)/tests/auth_crypto_test
+	$(BUILD)/tests/auth_crypto_test
 
 test-block:
 	mkdir -p $(BUILD)/tests
@@ -440,9 +449,9 @@ test-libx: libx
 	$(BUILD)/tests/libx_runtime_test
 
 # Build bootable ISO
-iso: rootfs kernel modules $(USER_ELF) $(USER_TERMINAL) $(USER_SYSTEMD) \
-	$(USER_SETUP) \
-	$(USER_COMMANDS) $(USER_KILO) $(USER_VCC) \
+iso: rootfs kernel modules $(USER_ELF) $(USER_TERMINAL) $(USER_SH) \
+	$(USER_SYSTEMD) \
+	$(USER_COMMANDS) $(USER_ADMIN_COMMANDS) $(USER_KILO) $(USER_VCC) \
 	$(USER_DOOM) $(SYSTEM_LIBC) graphics-libs libx
 	rm -rf $(ISO_ROOT)
 	mkdir -p $(ISO_ROOT)/boot/limine
@@ -528,6 +537,13 @@ $(USER_TERMINAL): $(USER_TERMINAL_SOURCE) $(USER_TERMINAL_HEADERS) \
 		-L$(BUILD)/libc \
 		-L$(ROOT)/system/lib $(USER_TERMINAL_LIBS)
 
+$(USER_SH): $(USER_SH_SOURCE) $(USER_COMMAND_HEADERS) \
+	$(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS)
+	mkdir -p $(SYSTEM_BIN)
+	$(CC) $(USER_CFLAGS) \
+		-o $@ $(USER_CRT0) $< \
+		-L$(BUILD)/libc -L$(ROOT)/system/lib $(USER_TERMINAL_LIBS)
+
 $(USER_KILO): $(USER_KILO_SOURCE) $(USER_KILO_HEADERS) \
 	$(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS)
 	mkdir -p $(SYSTEM_BIN)
@@ -570,15 +586,16 @@ $(USER_SYSTEMD): $(USER_SYSTEMD_SOURCE) $(USER_SYSTEMD_HEADERS) \
 		-L$(BUILD)/libc \
 		-L$(ROOT)/system/lib $(USER_SYSTEMD_LIBS)
 
-$(USER_SETUP): $(USER_SETUP_SOURCE) $(USER_TERMINAL_HEADERS) \
-	$(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS)
-	mkdir -p $(SYSTEM_BIN)
-	$(CC) $(USER_CFLAGS) \
-		-o $@ $(USER_CRT0) $< \
-		-L$(BUILD)/libc -L$(ROOT)/system/lib -lc
-
 $(SYSTEM2_TERMINAL): $(SYSTEM2_ROOT)/src/terminal.c \
-	$(USER_TERMINAL_HEADERS) $(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS)
+	$(USER_TERMINAL_HEADERS) $(SYSTEM2_AUTH_SOURCE) $(SYSTEM2_AUTH_HEADER) \
+	$(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS)
+	mkdir -p $(SYSTEM2_BIN)
+	$(CC) $(USER_CFLAGS) \
+		-o $@ $(USER_CRT0) $< $(SYSTEM2_AUTH_SOURCE) \
+		-L$(BUILD)/libc -L$(ROOT)/system/lib $(USER_TERMINAL_LIBS)
+
+$(SYSTEM2_SH): $(SYSTEM2_ROOT)/src/sh.c \
+	$(SYSTEM2_COMMAND_HEADERS) $(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS)
 	mkdir -p $(SYSTEM2_BIN)
 	$(CC) $(USER_CFLAGS) \
 		-o $@ $(USER_CRT0) $< \
@@ -591,11 +608,14 @@ $(SYSTEM2_INIT): $(SYSTEM2_ROOT)/src/systemd/systemd.c \
 		-o $@ $(USER_CRT0) $< \
 		-L$(BUILD)/libc -L$(ROOT)/system/lib $(USER_SYSTEMD_LIBS)
 
-$(SYSTEM2_COMMANDS): $(SYSTEM2_BIN)/%: $(SYSTEM2_COMMAND_SOURCE) \
-	$(USER_COMMAND_HEADERS) $(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS)
+$(SYSTEM2_COMMANDS): $(SYSTEM2_BIN)/%: $(SYSTEM2_COMMAND_SOURCE_DIR)/%.c \
+	$(SYSTEM2_COMMAND_COMMON) $(SYSTEM2_COMMAND_HEADERS) \
+	$(SYSTEM2_AUTH_HEADER) \
+	$(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS)
 	mkdir -p $(SYSTEM2_BIN)
-	$(CC) $(COMMAND_CFLAGS) $(COMMAND_DEFINE_$*) \
-		-o $@ $(USER_CRT0) $< \
+	$(CC) $(COMMAND_CFLAGS) \
+		-o $@ $(USER_CRT0) $< $(SYSTEM2_COMMAND_COMMON) \
+		$(if $(filter id,$*),$(SYSTEM2_AUTH_SOURCE)) \
 		-L$(BUILD)/libc -L$(ROOT)/system/lib $(USER_COMMAND_LIBS)
 
 $(SYSTEM2_KILO): $(USER_KILO_SOURCE) $(USER_KILO_HEADERS) \
@@ -627,18 +647,39 @@ $(SYSTEM2_DOOM):
 	}
 endif
 
-$(SYSTEM2_SETUP): $(USER_SETUP_SOURCE) $(USER_TERMINAL_HEADERS) \
+$(SYSTEM2_SETUP): $(SYSTEM2_SETUP_SOURCE) $(USER_TERMINAL_HEADERS) \
+	$(SYSTEM2_AUTH_SOURCE) $(SYSTEM2_AUTH_HEADER) \
 	$(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS)
 	mkdir -p $(SYSTEM2_BIN)
 	$(CC) $(USER_CFLAGS) \
-		-o $@ $(USER_CRT0) $< \
+		-o $@ $(USER_CRT0) $(SYSTEM2_SETUP_SOURCE) $(SYSTEM2_AUTH_SOURCE) \
 		-L$(BUILD)/libc -L$(ROOT)/system/lib -lc
 
-$(USER_COMMANDS): $(SYSTEM_BIN)/%: $(USER_COMMAND_SOURCE) \
+$(SYSTEM2_ADMIN_COMMANDS): $(SYSTEM2_ROOT)/sbin/%: \
+	$(SYSTEM2_COMMAND_SOURCE_DIR)/%.c $(SYSTEM2_COMMAND_COMMON) \
+	$(SYSTEM2_COMMAND_HEADERS) $(SYSTEM2_AUTH_SOURCE) \
+	$(SYSTEM2_AUTH_HEADER) $(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS)
+	mkdir -p $(SYSTEM2_ROOT)/sbin
+	$(CC) $(COMMAND_CFLAGS) \
+		-o $@ $(USER_CRT0) $< $(SYSTEM2_COMMAND_COMMON) \
+		$(SYSTEM2_AUTH_SOURCE) \
+		-L$(BUILD)/libc -L$(ROOT)/system/lib $(USER_COMMAND_LIBS)
+
+$(USER_ADMIN_COMMANDS): $(ROOT)/system/sbin/%: \
+	$(USER_COMMAND_SOURCE_DIR)/%.c $(USER_COMMAND_HEADERS) \
+	$(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS)
+	mkdir -p $(ROOT)/system/sbin
+	$(CC) $(COMMAND_CFLAGS) \
+		-o $@ $(USER_CRT0) $< \
+		-L$(BUILD)/libc -L$(ROOT)/system/lib $(USER_COMMAND_LIBS)
+
+$(USER_COMMANDS): $(SYSTEM_BIN)/%: $(USER_COMMAND_SOURCE_DIR)/%.c \
+	$(USER_COMMAND_COMMON) $(USER_COMMAND_MAINTENANCE) \
 	$(USER_COMMAND_HEADERS) $(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS)
 	mkdir -p $(SYSTEM_BIN)
-	$(CC) $(COMMAND_CFLAGS) $(COMMAND_DEFINE_$*) \
-		-o $@ $(USER_CRT0) $< \
+	$(CC) $(COMMAND_CFLAGS) \
+		-o $@ $(USER_CRT0) $< $(USER_COMMAND_COMMON) \
+		$(if $(filter update-disk repair-bootloader,$*),$(USER_COMMAND_MAINTENANCE)) \
 		-L$(BUILD)/libc -L$(ROOT)/system/lib $(USER_COMMAND_LIBS)
 
 # Normal QEMU run

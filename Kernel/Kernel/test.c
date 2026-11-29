@@ -230,6 +230,23 @@ static bool test_vmm(void)
         return false;
     }
 
+    uint64_t kernel_probe_address =
+        (uint64_t)(uintptr_t)&vmm_kernel_data_probe;
+    if (vmm_translate_in(isolated, kernel_probe_address) != 0 ||
+        vmm_map_page_in(
+            isolated,
+            kernel_probe_address,
+            isolated_physical,
+            user_flags))
+    {
+        serial_log(
+            SERIAL_LOG_ERROR,
+            "VMM kernel/user mapping isolation FAILED"
+        );
+        vmm_destroy_address_space(isolated);
+        return false;
+    }
+
     vmm_address_space_t cloned =
         vmm_clone_address_space(isolated);
     uint64_t cloned_physical =
@@ -238,7 +255,7 @@ static bool test_vmm(void)
         cloned
             ? vmm_translate_in(
                 cloned,
-                (uint64_t)(uintptr_t)&vmm_kernel_data_probe
+                kernel_probe_address
             )
             : 0;
     uint64_t *cloned_page =
@@ -246,7 +263,7 @@ static bool test_vmm(void)
             ? paging_phys_to_virt(cloned_physical)
             : NULL;
 
-    if (!cloned || !cloned_physical || !cloned_kernel_data ||
+    if (!cloned || !cloned_physical || cloned_kernel_data ||
         cloned_physical == isolated_physical ||
         !cloned_page ||
         cloned_page[0] != isolated_page[0])

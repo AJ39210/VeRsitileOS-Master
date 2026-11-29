@@ -5,12 +5,14 @@
 #include "idt.h"
 #include "installer.h"
 #include "drm.h"
+#include "heap.h"
 #include "keyboard.h"
 #include "module.h"
 #include "mouse.h"
 #include "panic.h"
 #include "serial.h"
 #include "syscall.h"
+#include "linux_syscall.h"
 #include "task.h"
 #include "timer.h"
 #include "vesa.h"
@@ -32,6 +34,114 @@ extern void syscall_stub(void);
 static os_draw_command_t syscall_draw_batch_commands[
     SYSCALL_DRAW_BATCH_MAX
 ];
+static uint32_t syscall_random_state[16];
+static bool syscall_random_seeded;
+
+static uint32_t syscall_rotate_left(uint32_t value, uint32_t amount)
+{
+    return (value << amount) | (value >> (32 - amount));
+}
+
+static void syscall_chacha_quarter_round(
+    uint32_t state[16],
+    uint32_t a,
+    uint32_t b,
+    uint32_t c,
+    uint32_t d
+)
+{
+    state[a] += state[b];
+    state[d] = syscall_rotate_left(state[d] ^ state[a], 16);
+    state[c] += state[d];
+    state[b] = syscall_rotate_left(state[b] ^ state[c], 12);
+    state[a] += state[b];
+    state[d] = syscall_rotate_left(state[d] ^ state[a], 8);
+    state[c] += state[d];
+    state[b] = syscall_rotate_left(state[b] ^ state[c], 7);
+}
+
+bool syscall_random_seed(const uint64_t *values, uint64_t value_count)
+{
+    if (!values || value_count < 7)
+        return false;
+
+    syscall_random_state[0] = 0x61707865;
+    syscall_random_state[1] = 0x3320646e;
+    syscall_random_state[2] = 0x79622d32;
+    syscall_random_state[3] = 0x6b206574;
+    for (uint32_t i = 0; i < 4; i++)
+    {
+        syscall_random_state[4 + i * 2] = (uint32_t)values[i];
+        syscall_random_state[5 + i * 2] = (uint32_t)(values[i] >> 32);
+    }
+    syscall_random_state[12] = 1;
+    syscall_random_state[13] = (uint32_t)values[4];
+    syscall_random_state[14] = (uint32_t)values[5];
+    syscall_random_state[15] = (uint32_t)values[6];
+    syscall_random_seeded = true;
+    return true;
+}
+
+static void syscall_chacha_block(uint8_t output[64])
+{
+    uint32_t working[16];
+    for (uint32_t i = 0; i < 16; i++)
+        working[i] = syscall_random_state[i];
+
+    for (uint32_t round = 0; round < 10; round++)
+    {
+        syscall_chacha_quarter_round(working, 0, 4, 8, 12);
+        syscall_chacha_quarter_round(working, 1, 5, 9, 13);
+        syscall_chacha_quarter_round(working, 2, 6, 10, 14);
+        syscall_chacha_quarter_round(working, 3, 7, 11, 15);
+        syscall_chacha_quarter_round(working, 0, 5, 10, 15);
+        syscall_chacha_quarter_round(working, 1, 6, 11, 12);
+        syscall_chacha_quarter_round(working, 2, 7, 8, 13);
+        syscall_chacha_quarter_round(working, 3, 4, 9, 14);
+    }
+
+    for (uint32_t i = 0; i < 16; i++)
+    {
+        uint32_t word = working[i] + syscall_random_state[i];
+        output[i * 4] = (uint8_t)word;
+        output[i * 4 + 1] = (uint8_t)(word >> 8);
+        output[i * 4 + 2] = (uint8_t)(word >> 16);
+        output[i * 4 + 3] = (uint8_t)(word >> 24);
+        working[i] = 0;
+    }
+
+    syscall_random_state[12]++;
+    if (!syscall_random_state[12] && ++syscall_random_state[13] == 0 &&
+        ++syscall_random_state[14] == 0)
+        syscall_random_state[15]++;
+}
+
+static int64_t syscall_random_bytes_chacha(
+    uint64_t user_buffer,
+    uint64_t size
+)
+{
+    uint8_t block[64];
+    uint64_t completed = 0;
+    while (completed < size)
+    {
+        syscall_chacha_block(block);
+        uint64_t amount = size - completed;
+        if (amount > sizeof(block))
+            amount = sizeof(block);
+        if (!task_copy_to_user(
+                user_buffer + completed, block, amount))
+        {
+            for (uint32_t i = 0; i < sizeof(block); i++)
+                block[i] = 0;
+            return completed ? (int64_t)completed : -SYSCALL_EFAULT;
+        }
+        completed += amount;
+    }
+    for (uint32_t i = 0; i < sizeof(block); i++)
+        block[i] = 0;
+    return (int64_t)completed;
+}
 
 static int64_t syscall_write(
     int64_t descriptor,
@@ -153,7 +263,13 @@ static int64_t syscall_open(uint64_t user_path, uint64_t flags)
             return -SYSCALL_EFAULT;
 
         if (path[i] == '\0')
-            return task_open_file(path, (int)flags);
+        {
+            char resolved_path[SYSCALL_PATH_MAX];
+            int64_t result = task_resolve_path(path, resolved_path);
+            return result < 0
+                ? result
+                : task_open_file(resolved_path, (int)flags);
+        }
     }
 
     return -SYSCALL_ENAMETOOLONG;
@@ -172,6 +288,71 @@ static int64_t syscall_copy_path(uint64_t user_path, char path[SYSCALL_PATH_MAX]
             return 0;
     }
     return -SYSCALL_ENAMETOOLONG;
+}
+
+static int64_t syscall_copy_scoped_path(
+    uint64_t user_path,
+    char path[SYSCALL_PATH_MAX]
+)
+{
+    char unscoped[SYSCALL_PATH_MAX];
+    int64_t result = syscall_copy_path(user_path, unscoped);
+    if (result < 0)
+        return result;
+    return task_resolve_path(unscoped, path);
+}
+
+static int64_t syscall_random_bytes(uint64_t user_buffer, uint64_t size)
+{
+    if (size > SYSCALL_MAX_IO)
+        return -SYSCALL_EINVAL;
+    if (size && !task_user_range_valid(user_buffer, size, true))
+        return -SYSCALL_EFAULT;
+    if (!size)
+        return 0;
+
+    if (syscall_random_seeded)
+        return syscall_random_bytes_chacha(user_buffer, size);
+
+    uint32_t eax = 1;
+    uint32_t ebx;
+    uint32_t ecx;
+    uint32_t edx;
+    __asm__ volatile (
+        "cpuid"
+        : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+    );
+    if (!(ecx & (1U << 30)))
+        return -SYSCALL_ENOSYS;
+
+    uint64_t completed = 0;
+    while (completed < size)
+    {
+        uint64_t value = 0;
+        uint8_t success = 0;
+        for (uint32_t attempt = 0; attempt < 10 && !success; attempt++)
+            __asm__ volatile (
+                "rdrand %0; setc %1"
+                : "=r"(value), "=qm"(success)
+                :
+                : "cc");
+        if (!success)
+            return completed
+                ? (int64_t)completed
+                : -SYSCALL_EAGAIN;
+        uint64_t amount = size - completed;
+        if (amount > sizeof(value))
+            amount = sizeof(value);
+        if (!task_copy_to_user(
+                user_buffer + completed,
+                &value,
+                amount))
+            return completed
+                ? (int64_t)completed
+                : -SYSCALL_EFAULT;
+        completed += amount;
+    }
+    return (int64_t)completed;
 }
 
 static int64_t syscall_execute_draw(const os_draw_command_t *command)
@@ -260,6 +441,7 @@ static int64_t syscall_screen_region(uint64_t user_region, bool read_screen)
     if (region.width == 0 || region.height == 0 ||
         region.stride < region.width ||
         region.width > UINT64_MAX / sizeof(uint32_t) ||
+        region.y > UINT64_MAX - (region.height - 1) ||
         (region.height - 1) >
             (UINT64_MAX / sizeof(uint32_t) - region.width) /
                 region.stride)
@@ -277,23 +459,62 @@ static int64_t syscall_screen_region(uint64_t user_region, bool read_screen)
             read_screen))
         return -SYSCALL_EFAULT;
 
-    bool success = read_screen
-        ? drm_read_pixels(
-            region.x,
-            region.y,
-            region.width,
-            region.height,
-            (uint32_t *)(uintptr_t)region.pixels,
-            region.stride)
-        : drm_blit(
-            region.x,
-            region.y,
-            region.width,
-            region.height,
-            region.pixels,
-            region.stride);
-    if (!success)
+    if (region.width > UINT64_MAX / sizeof(uint32_t))
         return -SYSCALL_EINVAL;
+
+    uint64_t row_size = region.width * sizeof(uint32_t);
+    uint32_t *row = kmalloc(row_size);
+    if (!row)
+        return -SYSCALL_ENOMEM;
+
+    for (uint64_t current_row = 0;
+         current_row < region.height;
+         current_row++)
+    {
+        uint64_t user_row =
+            (uint64_t)(uintptr_t)region.pixels +
+            current_row * region.stride * sizeof(uint32_t);
+        if (read_screen)
+        {
+            if (!drm_read_pixels(
+                region.x,
+                region.y + current_row,
+                region.width,
+                1,
+                row,
+                region.width))
+            {
+                kfree(row);
+                return -SYSCALL_EINVAL;
+            }
+            if (!task_copy_to_user(user_row, row, row_size))
+            {
+                kfree(row);
+                return -SYSCALL_EFAULT;
+            }
+        }
+        else
+        {
+            if (!task_copy_from_user(row, user_row, row_size))
+            {
+                kfree(row);
+                return -SYSCALL_EFAULT;
+            }
+            if (!drm_blit(
+                    region.x,
+                    region.y + current_row,
+                    region.width,
+                    1,
+                    row,
+                    region.width))
+            {
+                kfree(row);
+                return -SYSCALL_EINVAL;
+            }
+        }
+    }
+
+    kfree(row);
     return 0;
 }
 
@@ -346,7 +567,13 @@ static int64_t syscall_socketpair(
 )
 {
     int descriptors[2];
-    int64_t result = task_socketpair(domain, type, protocol, descriptors);
+    int64_t result = task_socketpair(
+        domain,
+        type,
+        protocol,
+        false,
+        false,
+        descriptors);
     if (result < 0)
         return result;
     if (!task_copy_to_user(
@@ -421,10 +648,17 @@ static int64_t syscall_readdir(uint64_t user_request, uint64_t user_entries)
     if (request.capacity == 0 ||
         request.capacity > SYSCALL_READDIR_MAX)
         return -SYSCALL_EINVAL;
+    if (request.path[sizeof(request.path) - 1] != '\0')
+        return -SYSCALL_EINVAL;
+
+    char resolved_path[SYSCALL_PATH_MAX];
+    int64_t result = task_resolve_path(request.path, resolved_path);
+    if (result < 0)
+        return result;
 
     vfs_dirent_t entries[SYSCALL_READDIR_MAX];
     int64_t count = vfs_list(
-        request.path,
+        resolved_path,
         request.offset,
         entries,
         request.capacity
@@ -768,8 +1002,12 @@ irq_frame_t *syscall_dispatch(irq_frame_t *frame)
                 result = -SYSCALL_EINVAL;
                 break;
             }
+            char resolved_path[SYSCALL_PATH_MAX];
+            result = task_resolve_path(request.path, resolved_path);
+            if (result < 0)
+                break;
             result = task_spawn_elf_command(
-                request.path,
+                resolved_path,
                 request.argument[0] ? request.argument : NULL);
             if (result < 0)
             {
@@ -854,7 +1092,7 @@ irq_frame_t *syscall_dispatch(irq_frame_t *frame)
         case SYS_MODULE_LOAD:
         {
             char path[SYSCALL_PATH_MAX];
-            result = syscall_copy_path(frame->rdi, path);
+            result = syscall_copy_scoped_path(frame->rdi, path);
             if (result == 0)
                 result = kernel_module_load(path);
             break;
@@ -872,7 +1110,7 @@ irq_frame_t *syscall_dispatch(irq_frame_t *frame)
         case SYS_ISDIR:
         {
             char path[SYSCALL_PATH_MAX];
-            result = syscall_copy_path(frame->rdi, path);
+            result = syscall_copy_scoped_path(frame->rdi, path);
             if (result == 0)
             {
                 if (frame->rax == SYS_MKDIR)
@@ -900,31 +1138,8 @@ irq_frame_t *syscall_dispatch(irq_frame_t *frame)
         case SYS_SPAWN_ELF:
         {
             char path[SYSCALL_PATH_MAX];
-            uint64_t i;
-            bool path_copied = true;
-            bool path_terminated = false;
-            for (i = 0; i < sizeof(path); i++)
-            {
-                if (!task_copy_from_user(
-                        &path[i],
-                        frame->rdi + i,
-                        sizeof(path[i])))
-                {
-                    path_copied = false;
-                    break;
-                }
-                if (path[i] == '\0')
-                {
-                    path_terminated = true;
-                    break;
-                }
-            }
-
-            if (i == sizeof(path))
-                result = -SYSCALL_ENAMETOOLONG;
-            else if (!path_copied)
-                result = -SYSCALL_EFAULT;
-            else if (path_terminated)
+            result = syscall_copy_scoped_path(frame->rdi, path);
+            if (result == 0)
             {
                 result = task_spawn_elf(path);
                 if (result < 0)
@@ -949,6 +1164,102 @@ irq_frame_t *syscall_dispatch(irq_frame_t *frame)
             result = (int64_t)task_current_pid();
             break;
 
+        case SYS_GETUID:
+            result = (int64_t)task_current_uid();
+            break;
+
+        case SYS_GETEUID:
+            result = (int64_t)task_current_euid();
+            break;
+
+        case SYS_GETGID:
+            result = (int64_t)task_current_gid();
+            break;
+
+        case SYS_GETEGID:
+            result = (int64_t)task_current_egid();
+            break;
+
+        case SYS_SETUID:
+            result = frame->rdi > UINT32_MAX
+                ? -SYSCALL_EINVAL
+                : task_set_uid((uint32_t)frame->rdi);
+            break;
+
+        case SYS_SETGID:
+            result = frame->rdi > UINT32_MAX
+                ? -SYSCALL_EINVAL
+                : task_set_gid((uint32_t)frame->rdi);
+            break;
+
+        case SYS_GETGROUPS:
+            result = frame->rsi > UINT32_MAX
+                ? -SYSCALL_EINVAL
+                : task_get_groups(frame->rdi, (uint32_t)frame->rsi);
+            break;
+
+        case SYS_SETGROUPS:
+            result = frame->rsi > UINT32_MAX
+                ? -SYSCALL_EINVAL
+                : task_set_groups(frame->rdi, (uint32_t)frame->rsi);
+            break;
+
+        case SYS_CHMOD:
+        {
+            char path[SYSCALL_PATH_MAX];
+            result = syscall_copy_scoped_path(frame->rdi, path);
+            if (result == 0 && frame->rsi > UINT32_MAX)
+                result = -SYSCALL_EINVAL;
+            if (result == 0)
+                result = vfs_chmod(path, (uint32_t)frame->rsi);
+            break;
+        }
+
+        case SYS_CHOWN:
+        {
+            char path[SYSCALL_PATH_MAX];
+            result = syscall_copy_scoped_path(frame->rdi, path);
+            if (result == 0 &&
+                (frame->rsi > UINT32_MAX || frame->rdx > UINT32_MAX))
+                result = -SYSCALL_EINVAL;
+            if (result == 0)
+                result = vfs_chown(
+                    path,
+                    (uint32_t)frame->rsi,
+                    (uint32_t)frame->rdx);
+            break;
+        }
+
+        case SYS_RENAME:
+        {
+            char old_path[SYSCALL_PATH_MAX];
+            char new_path[SYSCALL_PATH_MAX];
+            result = syscall_copy_scoped_path(frame->rdi, old_path);
+            if (result == 0)
+                result = syscall_copy_scoped_path(frame->rsi, new_path);
+            if (result == 0 && frame->rdx > 1)
+                result = -SYSCALL_EINVAL;
+            if (result == 0)
+                result = vfs_rename(
+                    old_path,
+                    new_path,
+                    frame->rdx != 0);
+            break;
+        }
+
+        case SYS_CHROOT:
+        {
+            char path[SYSCALL_PATH_MAX];
+            result = syscall_copy_path(frame->rdi, path);
+            if (result == 0)
+                result = task_change_root(path);
+            break;
+        }
+
+        case SYS_RANDOM_BYTES:
+            result = syscall_random_bytes(frame->rdi, frame->rsi);
+            break;
+
         case SYS_YIELD:
             network_poll();
             result = 0;
@@ -971,4 +1282,5 @@ irq_frame_t *syscall_dispatch(irq_frame_t *frame)
 void syscall_init(void)
 {
     idt_set_user_gate(SYSCALL_VECTOR, syscall_stub);
+    linux_syscall_init();
 }

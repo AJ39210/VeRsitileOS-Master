@@ -25,6 +25,7 @@ typedef struct __attribute__((packed))
 } idt_pointer_t;
 
 static idt_entry_t idt[IDT_ENTRIES];
+static void (*idt_handlers[IDT_ENTRIES])(void);
 
 extern void idt_load(idt_pointer_t *pointer);
 extern void idt_default_handler(void);
@@ -39,6 +40,7 @@ void idt_set_gate_ist(
         return;
 
     uint64_t address = (uint64_t)handler;
+    idt_handlers[vector] = handler;
 
     idt[vector].offset_low = address & 0xFFFF;
     idt[vector].selector = GDT_KERNEL_CODE;
@@ -51,6 +53,30 @@ void idt_set_gate_ist(
     idt[vector].offset_high = (address >> 32) & 0xFFFFFFFF;
 
     idt[vector].reserved = 0;
+}
+
+void (*idt_get_handler(uint8_t vector))(void)
+{
+    return idt_handlers[vector];
+}
+
+void idt_set_kpti_gate(uint8_t vector, uint64_t address)
+{
+    idt[vector].offset_low = address & 0xFFFF;
+    idt[vector].offset_middle = (address >> 16) & 0xFFFF;
+    idt[vector].offset_high = (address >> 32) & 0xFFFFFFFF;
+}
+
+bool idt_map_kpti_regions(
+    vmm_address_space_t address_space,
+    uint64_t flags
+)
+{
+    return vmm_map_kernel_range_in(
+        address_space,
+        (uint64_t)(uintptr_t)idt,
+        sizeof(idt),
+        flags);
 }
 
 void idt_set_gate(uint8_t vector, void (*handler)(void))

@@ -1,7 +1,9 @@
 
 #include <stdint.h>
+#include <stddef.h>
 
 #include "gdt.h"
+#include "vmm.h"
 
 #define GDT_ENTRIES 7
 #define IST_STACK_SIZE 16384
@@ -14,7 +16,15 @@ typedef struct __attribute__((packed))
 
 static uint64_t gdt[GDT_ENTRIES];
 
-static tss_t tss;
+tss_t gdt_tss;
+
+_Static_assert(offsetof(tss_t, rsp0) == 4, "TSS RSP0 offset changed");
+_Static_assert(
+    offsetof(tss_t, syscall_user_rsp) == 104,
+    "TSS syscall user RSP offset changed");
+_Static_assert(
+    offsetof(tss_t, syscall_kernel_cr3) == 112,
+    "TSS syscall kernel CR3 offset changed");
 
 /* Dedicated exception stacks. */
 static uint8_t double_fault_stack[IST_STACK_SIZE]
@@ -46,22 +56,60 @@ static void gdt_set_tss(uint64_t base, uint32_t limit)
 
 void gdt_set_kernel_stack(uint64_t stack)
 {
-    tss.rsp0 = stack;
+    gdt_tss.rsp0 = stack;
+}
+
+void gdt_set_syscall_kernel_cr3(uint64_t root)
+{
+    gdt_tss.syscall_kernel_cr3 = root;
 }
 
 void gdt_set_ist_stack(uint8_t ist, uint64_t stack)
 {
     switch (ist)
     {
-        case 1: tss.ist1 = stack; break;
-        case 2: tss.ist2 = stack; break;
-        case 3: tss.ist3 = stack; break;
-        case 4: tss.ist4 = stack; break;
-        case 5: tss.ist5 = stack; break;
-        case 6: tss.ist6 = stack; break;
-        case 7: tss.ist7 = stack; break;
+        case 1: gdt_tss.ist1 = stack; break;
+        case 2: gdt_tss.ist2 = stack; break;
+        case 3: gdt_tss.ist3 = stack; break;
+        case 4: gdt_tss.ist4 = stack; break;
+        case 5: gdt_tss.ist5 = stack; break;
+        case 6: gdt_tss.ist6 = stack; break;
+        case 7: gdt_tss.ist7 = stack; break;
         default: break;
     }
+}
+
+bool gdt_map_kpti_regions(
+    vmm_address_space_t address_space,
+    uint64_t data_flags,
+    uint64_t stack_flags
+)
+{
+    return vmm_map_kernel_range_in(
+               address_space,
+               (uint64_t)(uintptr_t)gdt,
+               sizeof(gdt),
+               data_flags) &&
+        vmm_map_kernel_range_in(
+               address_space,
+               (uint64_t)(uintptr_t)&gdt_tss,
+               sizeof(gdt_tss),
+               data_flags | VMM_WRITABLE) &&
+        vmm_map_kernel_range_in(
+               address_space,
+               (uint64_t)(uintptr_t)double_fault_stack,
+               sizeof(double_fault_stack),
+               stack_flags) &&
+        vmm_map_kernel_range_in(
+               address_space,
+               (uint64_t)(uintptr_t)nmi_stack,
+               sizeof(nmi_stack),
+               stack_flags) &&
+        vmm_map_kernel_range_in(
+               address_space,
+               (uint64_t)(uintptr_t)machine_check_stack,
+               sizeof(machine_check_stack),
+               stack_flags);
 }
 
 void gdt_init(void)
@@ -69,15 +117,15 @@ void gdt_init(void)
     for (uint32_t i = 0; i < GDT_ENTRIES; i++)
         gdt[i] = 0;
 
-    gdt[1] = 0x00AF9A000000FFFFULL;
-    gdt[2] = 0x00CF92000000FFFFULL;
-    gdt[3] = 0x00CFF2000000FFFFULL;
-    gdt[4] = 0x00AFFA000000FFFFULL;
+    gdt[1] = 0x00AF9B000000FFFFULL;
+    gdt[2] = 0x00CF93000000FFFFULL;
+    gdt[3] = 0x00CFF3000000FFFFULL;
+    gdt[4] = 0x00AFFB000000FFFFULL;
 
-    tss = (tss_t){0};
+    gdt_tss = (tss_t){0};
 
     /* Deny user-mode I/O through the TSS I/O bitmap. */
-    tss.iomap_base = sizeof(tss_t);
+    gdt_tss.iomap_base = sizeof(tss_t);
 
     /* Configure dedicated exception stacks. */
     gdt_set_ist_stack(
@@ -96,7 +144,7 @@ void gdt_init(void)
     );
 
     gdt_set_tss(
-        (uint64_t)&tss,
+        (uint64_t)&gdt_tss,
         sizeof(tss_t) - 1
     );
 

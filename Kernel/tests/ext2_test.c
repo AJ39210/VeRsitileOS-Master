@@ -100,9 +100,18 @@ int main(int argc, char **argv)
         return fail("allocate test buffers");
 
     ext2_file_t file;
-    if (ext2_open(
-            &volume, "home/ada/large.bin", true, false, &file) < 0)
+    if (ext2_open_as(
+            &volume, "home/ada/large.bin", true, false, &file, 1001, 1002) < 0)
         return fail("open file for chunked write");
+    ext2_stat_t file_info;
+    if (!ext2_stat(&volume, "home/ada/large.bin", &file_info) ||
+        file_info.uid != 1001 || file_info.gid != 1002 ||
+        ext2_chmod(&volume, "home/ada/large.bin", 04750) < 0 ||
+        ext2_chown(&volume, "home/ada/large.bin", 1003, 1004) < 0 ||
+        !ext2_stat(&volume, "home/ada/large.bin", &file_info) ||
+        file_info.uid != 1003 || file_info.gid != 1004 ||
+        (file_info.mode & 07777U) != 0750)
+        return fail("preserve inode owner and permission metadata");
     for (size_t offset = 0; offset < payload_size;
          offset += write_chunk_size)
     {
@@ -163,6 +172,30 @@ int main(int argc, char **argv)
         ext2_write(&file, "5.0.7\n", 6) != 6)
         return fail("create file after writing two full-size files");
     ext2_close(&file);
+    if (ext2_rename(
+            &volume,
+            "etc/system/systemd/version",
+            "etc/system/systemd/version.new") < 0 ||
+        ext2_open(
+            &volume,
+            "etc/system/systemd/version",
+            false,
+            false,
+            &file) >= 0 ||
+        ext2_open(
+            &volume,
+            "etc/system/systemd/version.new",
+            false,
+            false,
+            &file) < 0 ||
+        file.size != 6)
+        return fail("rename file without replacing existing entries");
+    ext2_close(&file);
+    if (ext2_rename(
+            &volume,
+            "etc/system/systemd/version.new",
+            "etc/system/systemd/version") < 0)
+        return fail("rename file back to its original path");
 
     ext2_dirent_t entries[4];
     if (ext2_list(&volume, "home/ada", 0, entries, 4) != 2)

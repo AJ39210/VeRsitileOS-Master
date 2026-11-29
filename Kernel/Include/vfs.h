@@ -85,6 +85,15 @@ int64_t vfs_list(
 int64_t vfs_mkdir(const char *path);
 int64_t vfs_rmdir(const char *path);
 int64_t vfs_unlink(const char *path);
+int64_t vfs_chmod(const char *path, uint32_t mode);
+int64_t vfs_chown(const char *path, uint32_t uid, uint32_t gid);
+int64_t vfs_rename(
+    const char *old_path,
+    const char *new_path,
+    bool no_replace
+);
 bool vfs_is_directory(const char *path);
+bool vfs_stat(const char *path, ext2_stat_t *info);
+int64_t vfs_check_exec(const char *path);
 
 #endif

@@ -4,6 +4,8 @@
 
 #include <stdint.h>
 
+#include "vmm.h"
+
 #define GDT_KERNEL_CODE 0x08
 #define GDT_KERNEL_DATA 0x10
 #define GDT_USER_DATA   0x18
@@ -35,13 +37,23 @@ typedef struct __attribute__((packed))
     uint64_t reserved2;
     uint16_t reserved3;
     uint16_t iomap_base;
+    uint64_t syscall_user_rsp;
+    uint64_t syscall_kernel_cr3;
 
 } tss_t;
+
+extern tss_t gdt_tss;
 
 void gdt_init(void);
 
 void gdt_set_kernel_stack(uint64_t stack);
+void gdt_set_syscall_kernel_cr3(uint64_t root);
 
 void gdt_set_ist_stack(uint8_t ist, uint64_t stack);
+bool gdt_map_kpti_regions(
+    vmm_address_space_t address_space,
+    uint64_t data_flags,
+    uint64_t stack_flags
+);
 
 #endif

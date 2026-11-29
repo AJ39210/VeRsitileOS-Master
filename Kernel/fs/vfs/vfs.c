@@ -12,6 +12,7 @@
 #include "serial.h"
 #include "syscall.h"
 #include "sysfs.h"
+#include "task.h"
 #include "vfs.h"
 
 #define VFS_PATH_MAX 256
@@ -31,10 +32,12 @@ typedef struct
 typedef struct
 {
     bool used;
+    bool linked;
     char path[VFS_PATH_MAX];
     uint8_t *data;
     uint64_t size;
     uint64_t capacity;
+    uint32_t open_references;
 } ram_file_t;
 
 typedef struct
@@ -81,6 +84,13 @@ static bool initramfs_ready;
 static bool parent_path(const char *path, char *parent);
 static bool path_equals(const char *left, const char *right);
 static bool path_has_mount_prefix(const char *path, const char *mount);
+
+static void bytes_zero(void *buffer, uint64_t size)
+{
+    uint8_t *bytes = buffer;
+    for (uint64_t i = 0; i < size; i++)
+        bytes[i] = 0;
+}
 
 static bool find_fat32_volume(
     const char *path,
@@ -170,6 +180,121 @@ static uint64_t path_length(const char *path)
     while (path[length])
         length++;
     return length;
+}
+
+static bool parent_path(const char *path, char *parent);
+
+static bool vfs_permission_bits(
+    const ext2_stat_t *info,
+    uint32_t required
+)
+{
+    if (task_current_euid() == 0)
+        return true;
+    uint32_t shift;
+    if (task_current_euid() == info->uid)
+        shift = 6;
+    else if (task_current_in_group(info->gid))
+        shift = 3;
+    else
+        shift = 0;
+    return (((info->mode >> shift) & 7U) & required) == required;
+}
+
+static bool vfs_protected_mutation_path(const char *path)
+{
+    if (!path || path[0] != '/')
+        return false;
+    const char *component = path + 1;
+    if (!*component)
+        return true;
+    const char *end = component;
+    while (*end && *end != '/')
+        end++;
+    if (!*end)
+        return true;
+    static const char *const protected_roots[] = {
+        "bin", "sbin", "etc", "boot", "usr", "lib", "lib64",
+        "system", "init", "root", "opt"
+    };
+    uint64_t length = (uint64_t)(end - component);
+    for (uint32_t i = 0;
+         i < sizeof(protected_roots) / sizeof(protected_roots[0]);
+         i++)
+    {
+        uint64_t protected_length = 0;
+        while (protected_roots[i][protected_length])
+            protected_length++;
+        if (length != protected_length)
+            continue;
+        uint64_t j = 0;
+        while (j < length && component[j] == protected_roots[i][j])
+            j++;
+        if (j == length)
+            return true;
+    }
+    return false;
+}
+
+static int64_t vfs_require_root_for_mutation(const char *path)
+{
+    return task_current_euid() == 0 ||
+            !vfs_protected_mutation_path(path)
+        ? 0
+        : -SYSCALL_EPERM;
+}
+
+static int64_t vfs_ext2_check_access(
+    const char *path,
+    uint32_t required,
+    bool parent_only
+)
+{
+    char checked_path[VFS_PATH_MAX];
+    if (parent_only)
+    {
+        if (!parent_path(path, checked_path))
+            return -SYSCALL_EINVAL;
+        path = checked_path;
+    }
+
+    ext2_volume_t *volume;
+    const char *relative;
+    if (!find_ext2_volume(path, &volume, &relative))
+        return 0;
+    if (task_current_euid() == 0)
+        return 0;
+
+    ext2_stat_t info;
+    char prefix[VFS_PATH_MAX];
+    uint64_t length = 0;
+    if (!ext2_stat(volume, "", &info) ||
+        !vfs_permission_bits(&info, 1))
+        return -SYSCALL_EACCES;
+
+    while (relative[length] && length < sizeof(prefix) - 1)
+    {
+        prefix[length] = relative[length];
+        if (relative[length] == '/')
+        {
+            prefix[length] = '\0';
+            if (!ext2_stat(volume, prefix, &info) ||
+                !info.is_directory ||
+                !vfs_permission_bits(&info, 1))
+                return -SYSCALL_EACCES;
+        }
+        length++;
+    }
+    if (relative[length])
+        return -SYSCALL_ENAMETOOLONG;
+    prefix[length] = '\0';
+    if (!ext2_stat(volume, prefix, &info))
+        return -SYSCALL_ENOENT;
+    if (parent_only && !info.is_directory)
+        return -SYSCALL_ENOTDIR;
+    return vfs_permission_bits(&info, required)
+        ? 0
+        : -SYSCALL_EACCES;
 }
 
 static uint64_t tar_octal_value(const uint8_t *field, uint64_t length)
@@ -382,7 +507,8 @@ static int32_t ram_file_find(const char *path)
 {
     for (uint32_t i = 0; i < VFS_RAM_FILE_LIMIT; i++)
     {
-        if (ram_files[i].used && path_equals(ram_files[i].path, path))
+        if (ram_files[i].used && ram_files[i].linked &&
+            path_equals(ram_files[i].path, path))
             return (int32_t)i;
     }
     return -1;
@@ -816,6 +942,16 @@ bool vfs_clone_file(vfs_file_t *destination, const vfs_file_t *source)
 {
     if (!destination || !source)
         return false;
+    if (source->backend == VFS_BACKEND_RAMFS)
+    {
+        if (source->ram_file_index >= VFS_RAM_FILE_LIMIT ||
+            !ram_files[source->ram_file_index].used ||
+            ram_files[source->ram_file_index].open_references == UINT32_MAX)
+            return false;
+        ram_files[source->ram_file_index].open_references++;
+        *destination = *source;
+        return true;
+    }
     *destination = *source;
     if (source->backend == VFS_BACKEND_EXT2)
     {
@@ -830,6 +966,23 @@ void vfs_close_file(vfs_file_t *file)
 {
     if (file && file->backend == VFS_BACKEND_EXT2)
         ext2_close(&file->ext2_file);
+    if (file && file->backend == VFS_BACKEND_RAMFS &&
+        file->ram_file_index < VFS_RAM_FILE_LIMIT)
+    {
+        ram_file_t *ram_file = &ram_files[file->ram_file_index];
+        if (ram_file->used && ram_file->open_references)
+        {
+            ram_file->open_references--;
+            if (!ram_file->linked && !ram_file->open_references)
+            {
+                if (ram_file->data)
+                    kfree(ram_file->data);
+                bytes_zero(ram_file, sizeof(*ram_file));
+            }
+        }
+    }
+    if (file)
+        file->backend = VFS_BACKEND_NONE;
 }
 
 uint32_t vfs_mount_ext2_partitions(void)
@@ -951,6 +1104,9 @@ int64_t vfs_open(const char *path, vfs_file_t *file)
     int32_t ram_index = ram_file_find(path);
     if (ram_index >= 0)
     {
+        if (ram_files[ram_index].open_references == UINT32_MAX)
+            return -SYSCALL_EMFILE;
+        ram_files[ram_index].open_references++;
         file->backend = VFS_BACKEND_RAMFS;
         file->ram_file_index = (uint32_t)ram_index;
         file->size = ram_files[ram_index].size;
@@ -993,12 +1149,17 @@ int64_t vfs_open(const char *path, vfs_file_t *file)
             if (find_ext2_volume(
                     path, &ext2_volume, &ext2_relative_path))
             {
-                int64_t result = ext2_open(
+                int64_t access = vfs_ext2_check_access(path, 4, false);
+                if (access < 0)
+                    return access;
+                int64_t result = ext2_open_as(
                     ext2_volume,
                     ext2_relative_path,
                     false,
                     false,
-                    &file->ext2_file);
+                    &file->ext2_file,
+                    task_current_euid(),
+                    task_current_egid());
                 if (result < 0)
                     return result;
                 file->backend = VFS_BACKEND_EXT2;
@@ -1074,6 +1235,9 @@ int64_t vfs_open_write(
 {
     if (!path_is_valid(path) || !file || path_equals(path, "/"))
         return -SYSCALL_EINVAL;
+    int64_t protected_access = vfs_require_root_for_mutation(path);
+    if (protected_access < 0)
+        return protected_access;
     if (path_has_mount_prefix(path, "/dev") ||
         path_has_mount_prefix(path, "/proc") ||
         path_has_mount_prefix(path, "/sys") ||
@@ -1105,12 +1269,29 @@ int64_t vfs_open_write(
     const char *ext2_relative_path;
     if (find_ext2_volume(path, &ext2_volume, &ext2_relative_path))
     {
-        int64_t result = ext2_open(
+        ext2_stat_t info;
+        if (ext2_stat(ext2_volume, ext2_relative_path, &info))
+        {
+            int64_t access = vfs_ext2_check_access(path, 2, false);
+            if (access < 0)
+                return access;
+        }
+        else if (create)
+        {
+            int64_t access = vfs_ext2_check_access(path, 3, true);
+            if (access < 0)
+                return access;
+        }
+        else
+            return -SYSCALL_ENOENT;
+        int64_t result = ext2_open_as(
             ext2_volume,
             ext2_relative_path,
             create,
             truncate,
-            &file->ext2_file);
+            &file->ext2_file,
+            task_current_euid(),
+            task_current_egid());
         if (result < 0)
             return result;
         file->backend = VFS_BACKEND_EXT2;
@@ -1158,6 +1339,7 @@ int64_t vfs_open_write(
             return -SYSCALL_ENOMEM;
         ram_file_t *new_file = &ram_files[index];
         new_file->used = true;
+        new_file->linked = true;
         uint64_t length = path_length(path);
         for (uint64_t i = 0; i <= length; i++)
             new_file->path[i] = path[i];
@@ -1166,11 +1348,14 @@ int64_t vfs_open_write(
     ram_file_t *ram_file = &ram_files[index];
     if (truncate)
         ram_file->size = 0;
+    if (ram_file->open_references == UINT32_MAX)
+        return -SYSCALL_EMFILE;
     *file = (vfs_file_t) {
         .backend = VFS_BACKEND_RAMFS,
         .ram_file_index = (uint32_t)index,
         .size = ram_file->size
     };
+    ram_file->open_references++;
     uint64_t length = path_length(path);
     for (uint64_t i = 0; i <= length; i++)
         file->path[i] = path[i];
@@ -1846,6 +2031,29 @@ bool vfs_is_directory(const char *path)
     return path_is_valid(path) && vfs_is_directory_internal(path);
 }
 
+bool vfs_stat(const char *path, ext2_stat_t *info)
+{
+    ext2_volume_t *volume;
+    const char *relative;
+    return path_is_valid(path) && info &&
+        find_ext2_volume(path, &volume, &relative) &&
+        ext2_stat(volume, relative, info);
+}
+
+int64_t vfs_check_exec(const char *path)
+{
+    if (!path_is_valid(path))
+        return -SYSCALL_EINVAL;
+    ext2_stat_t info;
+    if (!vfs_stat(path, &info))
+        return 0;
+    if (info.is_directory)
+        return -SYSCALL_EACCES;
+    if (task_current_euid() == 0)
+        return (info.mode & 0111U) ? 0 : -SYSCALL_EACCES;
+    return vfs_ext2_check_access(path, 1, false);
+}
+
 int64_t vfs_list(
     const char *path,
     uint64_t offset,
@@ -1898,6 +2106,9 @@ int64_t vfs_list(
     const char *ext2_relative_path;
     if (find_ext2_volume(path, &ext2_volume, &ext2_relative_path))
     {
+        int64_t access = vfs_ext2_check_access(path, 5, false);
+        if (access < 0)
+            return access;
         ext2_dirent_t ext2_entries[16];
         uint64_t ext2_capacity = capacity > 16 ? 16 : capacity;
         int64_t count = ext2_list(
@@ -2016,7 +2227,7 @@ int64_t vfs_list(
     position = 0;
     for (uint32_t i = 0; i < VFS_RAM_FILE_LIMIT; i++)
     {
-        if (!ram_files[i].used)
+        if (!ram_files[i].used || !ram_files[i].linked)
             continue;
         char name[ISO9660_MAX_NAME];
         if (!direct_child_name(path, ram_files[i].path, name))
@@ -2077,6 +2288,9 @@ int64_t vfs_mkdir(const char *path)
 {
     if (!path_is_valid(path) || path_equals(path, "/"))
         return -SYSCALL_EINVAL;
+    int64_t protected_access = vfs_require_root_for_mutation(path);
+    if (protected_access < 0)
+        return protected_access;
     fat32_volume_t *fat_volume;
     const char *fat_relative_path;
     if (find_fat32_volume(path, &fat_volume, &fat_relative_path))
@@ -2084,7 +2298,16 @@ int64_t vfs_mkdir(const char *path)
     ext2_volume_t *ext2_volume;
     const char *ext2_relative_path;
     if (find_ext2_volume(path, &ext2_volume, &ext2_relative_path))
-        return ext2_mkdir(ext2_volume, ext2_relative_path);
+    {
+        int64_t access = vfs_ext2_check_access(path, 3, true);
+        if (access < 0)
+            return access;
+        return ext2_mkdir_as(
+            ext2_volume,
+            ext2_relative_path,
+            task_current_euid(),
+            task_current_egid());
+    }
     if (path_has_mount_prefix(path, "/dev") ||
         path_has_mount_prefix(path, "/proc") ||
         path_has_mount_prefix(path, "/sys") ||
@@ -2133,6 +2356,9 @@ int64_t vfs_rmdir(const char *path)
 {
     if (!path_is_valid(path) || path_equals(path, "/"))
         return -SYSCALL_EINVAL;
+    int64_t protected_access = vfs_require_root_for_mutation(path);
+    if (protected_access < 0)
+        return protected_access;
     if (path_equals(path, "/tmp") ||
         path_equals(path, "/var") ||
         path_equals(path, "/var/boot_logs"))
@@ -2146,7 +2372,12 @@ int64_t vfs_rmdir(const char *path)
     ext2_volume_t *ext2_volume;
     const char *ext2_relative_path;
     if (find_ext2_volume(path, &ext2_volume, &ext2_relative_path))
+    {
+        int64_t access = vfs_ext2_check_access(path, 3, true);
+        if (access < 0)
+            return access;
         return ext2_rmdir(ext2_volume, ext2_relative_path);
+    }
 
     uint32_t slot = VFS_RAM_DIR_LIMIT;
     for (uint32_t i = 0; i < VFS_RAM_DIR_LIMIT; i++)
@@ -2184,7 +2415,7 @@ int64_t vfs_rmdir(const char *path)
     for (uint32_t i = 0; i < VFS_RAM_FILE_LIMIT; i++)
     {
         char name[ISO9660_MAX_NAME];
-        if (ram_files[i].used &&
+        if (ram_files[i].used && ram_files[i].linked &&
             direct_child_name(ram_directories[slot].path,
                 ram_files[i].path, name))
             return -SYSCALL_ENOTEMPTY;
@@ -2216,6 +2447,9 @@ int64_t vfs_unlink(const char *path)
 {
     if (!path_is_valid(path) || path_equals(path, "/"))
         return -SYSCALL_EINVAL;
+    int64_t protected_access = vfs_require_root_for_mutation(path);
+    if (protected_access < 0)
+        return protected_access;
     if (path_equals(path, "/tmp") ||
         path_equals(path, "/var") ||
         path_has_mount_prefix(path, "/dev") ||
@@ -2232,12 +2466,28 @@ int64_t vfs_unlink(const char *path)
     ext2_volume_t *ext2_volume;
     const char *ext2_relative_path;
     if (find_ext2_volume(path, &ext2_volume, &ext2_relative_path))
+    {
+        int64_t access = vfs_ext2_check_access(path, 3, true);
+        if (access < 0)
+            return access;
         return ext2_unlink(ext2_volume, ext2_relative_path);
+    }
 
     if (vfs_is_directory_internal(path))
         return -SYSCALL_EISDIR;
-    if (ram_file_find(path) >= 0)
-        return -SYSCALL_ENOTSUP;
+    int32_t ram_index = ram_file_find(path);
+    if (ram_index >= 0)
+    {
+        ram_file_t *file = &ram_files[ram_index];
+        file->linked = false;
+        if (!file->open_references)
+        {
+            if (file->data)
+                kfree(file->data);
+            bytes_zero(file, sizeof(*file));
+        }
+        return 0;
+    }
     if (initramfs_find(path))
         return -SYSCALL_EROFS;
     iso9660_file_t existing;
@@ -2246,4 +2496,177 @@ int64_t vfs_unlink(const char *path)
             ? -SYSCALL_EISDIR
             : -SYSCALL_EROFS;
     return -SYSCALL_ENOENT;
+}
+
+int64_t vfs_chmod(const char *path, uint32_t mode)
+{
+    if (!path_is_valid(path))
+        return -SYSCALL_EINVAL;
+    int64_t protected_access = vfs_require_root_for_mutation(path);
+    if (protected_access < 0)
+        return protected_access;
+    ext2_volume_t *volume;
+    const char *relative;
+    if (!find_ext2_volume(path, &volume, &relative))
+        return -SYSCALL_ENOTSUP;
+    int64_t access = vfs_ext2_check_access(path, 0, false);
+    if (access < 0)
+        return access;
+    ext2_stat_t info;
+    if (!ext2_stat(volume, relative, &info))
+        return -SYSCALL_ENOENT;
+    if (task_current_euid() != 0 &&
+        task_current_euid() != info.uid)
+        return -SYSCALL_EPERM;
+    return ext2_chmod(volume, relative, mode);
+}
+
+int64_t vfs_chown(const char *path, uint32_t uid, uint32_t gid)
+{
+    if (!path_is_valid(path))
+        return -SYSCALL_EINVAL;
+    int64_t protected_access = vfs_require_root_for_mutation(path);
+    if (protected_access < 0)
+        return protected_access;
+    ext2_volume_t *volume;
+    const char *relative;
+    if (!find_ext2_volume(path, &volume, &relative))
+        return -SYSCALL_ENOTSUP;
+    int64_t access = vfs_ext2_check_access(path, 0, false);
+    if (access < 0)
+        return access;
+    ext2_stat_t info;
+    if (!ext2_stat(volume, relative, &info))
+        return -SYSCALL_ENOENT;
+    if (task_current_euid() != 0)
+    {
+        if (task_current_euid() != info.uid || uid != info.uid ||
+            !task_current_in_group(gid))
+            return -SYSCALL_EPERM;
+    }
+    return ext2_chown(volume, relative, uid, gid);
+}
+
+int64_t vfs_rename(
+    const char *old_path,
+    const char *new_path,
+    bool no_replace
+)
+{
+    if (!path_is_valid(old_path) || !path_is_valid(new_path) ||
+        path_equals(old_path, "/") || path_equals(new_path, "/"))
+        return -SYSCALL_EINVAL;
+    int64_t protected_access = vfs_require_root_for_mutation(old_path);
+    if (protected_access < 0)
+        return protected_access;
+    protected_access = vfs_require_root_for_mutation(new_path);
+    if (protected_access < 0)
+        return protected_access;
+    if (path_equals(old_path, new_path))
+        return 0;
+    if (path_has_mount_prefix(old_path, "/dev") ||
+        path_has_mount_prefix(old_path, "/proc") ||
+        path_has_mount_prefix(old_path, "/sys") ||
+        path_has_mount_prefix(old_path, "/var") ||
+        path_has_mount_prefix(new_path, "/dev") ||
+        path_has_mount_prefix(new_path, "/proc") ||
+        path_has_mount_prefix(new_path, "/sys") ||
+        path_has_mount_prefix(new_path, "/var"))
+        return -SYSCALL_EROFS;
+
+    char old_parent[VFS_PATH_MAX];
+    char new_parent[VFS_PATH_MAX];
+    if (!parent_path(old_path, old_parent) ||
+        !parent_path(new_path, new_parent) ||
+        !vfs_is_directory_internal(old_parent) ||
+        !vfs_is_directory_internal(new_parent))
+        return -SYSCALL_ENOENT;
+    int64_t access = vfs_ext2_check_access(old_path, 3, true);
+    if (access < 0)
+        return access;
+    access = vfs_ext2_check_access(new_path, 3, true);
+    if (access < 0)
+        return access;
+    ext2_volume_t *destination_ext2 = NULL;
+    if (find_fat32_volume(new_path, NULL, NULL) ||
+        (find_ext2_volume(new_path, &destination_ext2, NULL) &&
+         !path_equals(destination_ext2->mount_path, "/")))
+        return -SYSCALL_EXDEV;
+    if (vfs_is_directory_internal(old_path))
+        return -SYSCALL_EISDIR;
+
+    ext2_volume_t *source_ext2 = NULL;
+    ext2_volume_t *target_ext2 = NULL;
+    const char *source_relative = NULL;
+    const char *target_relative = NULL;
+    bool source_on_ext2 = find_ext2_volume(
+        old_path, &source_ext2, &source_relative);
+    bool target_on_ext2 = find_ext2_volume(
+        new_path, &target_ext2, &target_relative);
+    if (source_on_ext2 || target_on_ext2)
+    {
+        if (!source_on_ext2 || !target_on_ext2 ||
+            source_ext2 != target_ext2)
+            return -SYSCALL_EXDEV;
+        if (no_replace)
+        {
+            ext2_stat_t target_info;
+            if (ext2_stat(target_ext2, target_relative, &target_info))
+                return -SYSCALL_EEXIST;
+        }
+        return ext2_rename(
+            source_ext2, source_relative, target_relative);
+    }
+
+    int32_t source_index = ram_file_find(old_path);
+    if (source_index < 0)
+    {
+        vfs_file_t existing;
+        int64_t result = vfs_open(old_path, &existing);
+        if (result < 0)
+            return result;
+        vfs_close_file(&existing);
+        return -SYSCALL_ENOTSUP;
+    }
+
+    int32_t destination_index = ram_file_find(new_path);
+    bool destination_exists =
+        destination_index >= 0 || vfs_is_directory_internal(new_path);
+    if (destination_index < 0 && !destination_exists)
+    {
+        vfs_file_t existing;
+        int64_t result = vfs_open(new_path, &existing);
+        if (result == 0)
+        {
+            vfs_close_file(&existing);
+            destination_exists = true;
+        }
+        else if (result != -SYSCALL_ENOENT)
+            return result;
+    }
+    if (destination_exists && no_replace)
+        return -SYSCALL_EEXIST;
+    if (vfs_is_directory_internal(new_path))
+        return -SYSCALL_EISDIR;
+    if (destination_exists && destination_index < 0)
+        return -SYSCALL_EROFS;
+
+    if (destination_index >= 0)
+    {
+        if (destination_index == source_index)
+            return 0;
+        ram_file_t *destination = &ram_files[destination_index];
+        destination->linked = false;
+        if (!destination->open_references)
+        {
+            if (destination->data)
+                kfree(destination->data);
+            bytes_zero(destination, sizeof(*destination));
+        }
+    }
+
+    uint64_t length = path_length(new_path);
+    for (uint64_t i = 0; i <= length; i++)
+        ram_files[source_index].path[i] = new_path[i];
+    return 0;
 }

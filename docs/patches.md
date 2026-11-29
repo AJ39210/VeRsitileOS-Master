@@ -15,6 +15,9 @@ Kernel and userspace
     XX  Anonymous mmap, munmap, and mprotect support
     XX  User-space C runtime startup and command arguments
     XX  Kernel version reporting
+    X   Linux x86-64 `syscall` instruction entry, KPTI-safe stack/CR3
+        switching, and common file, memory, process, time, identity, and
+        socketpair syscalls; unimplemented syscall numbers return `ENOSYS`
 
 Libc and libraries
     XX  In-tree freestanding libc with memory, string, stdio, file, time,
@@ -99,6 +102,7 @@ Not implemented or not complete
 Other
     X  Human Interface Device (HID) (Boot-protocol USB keyboard and mouse supported over xHCI polling; tested with QEMU USB devices)
     XX  installer ( Added Legacy bios support + UEFI system support )
+
 
 
 Check more about stuff and things in staging.md ight ? 
