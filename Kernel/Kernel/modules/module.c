@@ -454,7 +454,7 @@ static uint64_t find_export(const char *name)
 
 static bool module_path_allowed(const char *path)
 {
-    static const char prefix[] = "/lib/modules/" KERNEL_VERSION "/";
+    static const char prefix[] = "/lib/modules/" KERNEL_MODULE_VERSION "/";
     size_t i = 0;
     while (prefix[i] && path[i] == prefix[i])
         i++;

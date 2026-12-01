@@ -156,6 +156,7 @@ enum
     OS_SYS_DISPLAY_MODE = 65,
     OS_SYS_POWER_CONTROL = 66,
     OS_SYS_SPAWN_TTY_COMMAND = 67,
+    OS_SYS_AUDIO_WRITE = 68,
     OS_SYS_SYSTEMD_LOG_CONTROL = 38,
     OS_SYS_SYSTEMD_WATCHDOG = 39,
     OS_SYS_DRAW_BATCH = 40,
@@ -341,6 +342,16 @@ static inline int64_t os_screen_read(os_screen_region_t *region)
         OS_SYS_SCREEN_READ,
         (uint64_t)(uintptr_t)region
     );
+}
+
+static inline int64_t os_audio_write(
+    const int16_t *samples,
+    uint64_t frames)
+{
+    return os_syscall2(
+        OS_SYS_AUDIO_WRITE,
+        (uint64_t)(uintptr_t)samples,
+        frames);
 }
 
 static inline int64_t os_kernel_panic(const char *message)

@@ -25,7 +25,15 @@ dev.md
 *.orig
 *.rej
 *~
+*.obj
+*.exe
+*.DS_Store
+*.log
+*.user
 
+.vs/
+Debug/
+Release/
 /Kernel/log.txt
 /Kernel/build/
 /build/
@@ -37,3 +45,5 @@ dev.md
 /Kernel/disk.img
 /Kernel/disk2.img
 /system/install/rootfs.tar
+system/src/apps/doomgeneric/doomgeneric.map
+system2/src/apps/doomgeneric/doomgeneric.map

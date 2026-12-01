@@ -77,7 +77,8 @@ enum syscall_number {
     SYS_SCREEN_BLIT_BATCH = 64,
     SYS_DISPLAY_MODE = 65,
     SYS_POWER_CONTROL = 66,
-    SYS_SPAWN_TTY_COMMAND = 67
+    SYS_SPAWN_TTY_COMMAND = 67,
+    SYS_AUDIO_WRITE = 68
 };
 
 enum syscall_error {

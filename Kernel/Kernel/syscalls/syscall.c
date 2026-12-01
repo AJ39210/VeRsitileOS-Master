@@ -23,6 +23,7 @@
 #include "os/gui.h"
 #include "poll.h"
 #include "sys/socket.h"
+#include "hda.h"
 
 #define SYSCALL_MAX_IO 65536
 #define SYSCALL_PATH_MAX 256
@@ -30,6 +31,7 @@
 #define SYSCALL_SCREEN_MAX_BYTES (64 * 1024 * 1024)
 #define SYSCALL_DRAW_BATCH_MAX 128
 #define SYSCALL_SCREEN_BLIT_BATCH_MAX 16
+#define SYSCALL_AUDIO_MAX_FRAMES 1024
 
 extern void syscall_stub(void);
 
@@ -565,6 +567,23 @@ static int64_t syscall_mouse_read(uint64_t user_buffer, uint64_t size)
     if (!task_copy_to_user(user_buffer, events, (uint64_t)result))
         return -SYSCALL_EFAULT;
     return result;
+}
+
+static int64_t syscall_audio_write(uint64_t user_samples, uint64_t frames)
+{
+    if (!frames || frames > SYSCALL_AUDIO_MAX_FRAMES)
+        return -SYSCALL_EINVAL;
+    if (!hda_audio_is_ready())
+        return -SYSCALL_ENODEV;
+
+    uint64_t bytes = frames * 2 * sizeof(int16_t);
+    if (!task_user_range_valid(user_samples, bytes, false))
+        return -SYSCALL_EFAULT;
+
+    int16_t samples[SYSCALL_AUDIO_MAX_FRAMES * 2];
+    if (!task_copy_from_user(samples, user_samples, bytes))
+        return -SYSCALL_EFAULT;
+    return hda_audio_write(samples, frames);
 }
 
 static int64_t syscall_keyboard_read(uint64_t user_buffer, uint64_t size)
@@ -1137,6 +1156,10 @@ irq_frame_t *syscall_dispatch(irq_frame_t *frame)
 
         case SYS_MOUSE_READ:
             result = syscall_mouse_read(frame->rdi, frame->rsi);
+            break;
+
+        case SYS_AUDIO_WRITE:
+            result = syscall_audio_write(frame->rdi, frame->rsi);
             break;
 
         case SYS_KEYBOARD_READ:

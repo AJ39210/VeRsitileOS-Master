@@ -8,6 +8,16 @@ OBJCOPY ?= objcopy
 MODULE_SIGNING_KEY ?= $(HOME)/.config/versitileos/module-signing-key.pem
 MODULE_SIGNING_PUBLIC_KEY = security/cert/module_signing_public_key.bin
 MODULE_SIGNING_KEY_DEPENDENCY = $(wildcard $(MODULE_SIGNING_KEY))
+DOOM_GENERIC_ROOT = $(ROOT)/system/src/apps/doomgeneric
+DOOM_GENERIC_SYSTEM2_ROOT = $(SYSTEM2_ROOT)/src/apps/doomgeneric
+DOOM_GENERIC_SOURCES = $(wildcard $(DOOM_GENERIC_ROOT)/*.c) \
+	$(wildcard $(DOOM_GENERIC_ROOT)/*.h) \
+	$(DOOM_GENERIC_ROOT)/Makefile
+DOOM_GENERIC_SYSTEM2_SOURCES = \
+	$(wildcard $(DOOM_GENERIC_SYSTEM2_ROOT)/*.c) \
+	$(wildcard $(DOOM_GENERIC_SYSTEM2_ROOT)/*.h) \
+	$(DOOM_GENERIC_SYSTEM2_ROOT)/Makefile
+DOOM_GENERIC_BACKEND = doomgeneric_versitile.o doomgeneric_compat.o
 
 ENABLED_DRIVER_SOURCES = $(foreach source,$(DRIVER_SOURCES),$(if $(filter y,$(DRIVER_ENABLE_$(source))),$(source)))
 KERNEL_MM_C_SOURCES = \
@@ -39,7 +49,7 @@ BOOT_SPLASH_DATA = $(BUILD)/bootsplash.rgb
 BOOT_SPLASH_OBJECT = $(BUILD)/bootsplash.o
 OBJECTS = $(C_OBJECTS) $(ASM_OBJECTS) $(RUST_LIBRARIES) \
 	$(PANIC_IMAGE_OBJECT) $(BOOT_SPLASH_OBJECT)
-MODULE_INSTALL_DIR = $(ROOT)/system/lib/modules/$(KERNEL_VERSION)
+MODULE_INSTALL_DIR = $(ROOT)/system/lib/modules/$(KERNEL_MODULE_VERSION)
 RADEONHD_MODULE_BUILD = $(BUILD)/modules/radeonhd.ko
 INTEL_HD2000_MODULE_BUILD = $(BUILD)/modules/intel_hd2000.ko
 NVIDIA_8400GS_MODULE_BUILD = $(BUILD)/modules/nvidia_8400gs.ko
@@ -611,10 +621,29 @@ $(USER_VCC): $(USER_VCC_SOURCE) $(USER_VCC_HEADERS) \
 		-L$(BUILD)/libc \
 		-L$(ROOT)/system/lib $(USER_COMMAND_LIBS)
 
+DOOM_GENERIC_SOURCE_TREE_AVAILABLE := $(and \
+	$(wildcard $(DOOM_GENERIC_ROOT)/doomgeneric.c), \
+	$(wildcard $(DOOM_GENERIC_ROOT)/doomgeneric_versitile.c))
 DOOM_SOURCE_TREE_AVAILABLE := $(and \
 	$(wildcard $(DOOM_ENGINE)/doomdef.c), \
 	$(wildcard $(DOOM_ROOT)/versitile/i_versitile_main.c))
-ifneq ($(strip $(DOOM_SOURCE_TREE_AVAILABLE)),)
+ifneq ($(strip $(DOOM_GENERIC_SOURCE_TREE_AVAILABLE)),)
+$(USER_DOOM): $(DOOM_GENERIC_SOURCES) $(USER_CRT0) \
+	$(LIBC_SHARED) $(LIBC_HEADERS)
+	$(MAKE) -C $(DOOM_GENERIC_ROOT) -f Makefile \
+		CC=$(CC) \
+		OBJDIR=$(abspath $(BUILD)/user/doomgeneric-system) \
+		OUTPUT=$(abspath $@) \
+		CRT0=$(abspath $(USER_CRT0)) \
+		DOOMGENERIC_BACKEND='$(DOOM_GENERIC_BACKEND)' \
+		CFLAGS='$(USER_CFLAGS) -DNORMALUNIX -DLINUX -D_DEFAULT_SOURCE \
+		-DVERSITILEOS -DFEATURE_SOUND -I $(abspath $(LIBC_INCLUDE)) \
+		-I $(abspath $(ROOT)/system/include) \
+		-I $(abspath $(DOOM_GENERIC_ROOT)) \
+		-include $(abspath $(DOOM_GENERIC_ROOT)/doomgeneric_compat.h)' \
+		LIBS='-L$(abspath $(BUILD)/libc) \
+		-L$(abspath $(ROOT)/system/lib) -lc'
+else ifneq ($(strip $(DOOM_SOURCE_TREE_AVAILABLE)),)
 $(USER_DOOM): $(DOOM_SOURCES) $(DOOM_PLATFORM_SOURCES) $(DOOM_HEADERS) \
 	$(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS)
 	mkdir -p $(SYSTEM_BIN)
@@ -700,7 +729,23 @@ $(SYSTEM2_VCC): $(USER_VCC_SOURCE) $(USER_VCC_HEADERS) \
 		-o $@ $(USER_CRT0) $(USER_VCC_SOURCE) \
 		-L$(BUILD)/libc -L$(ROOT)/system/lib $(USER_COMMAND_LIBS)
 
-ifneq ($(strip $(DOOM_SOURCE_TREE_AVAILABLE)),)
+ifneq ($(strip $(DOOM_GENERIC_SOURCE_TREE_AVAILABLE)),)
+$(SYSTEM2_DOOM): $(DOOM_GENERIC_SYSTEM2_SOURCES) $(USER_CRT0) \
+	$(LIBC_SHARED) $(LIBC_HEADERS)
+	$(MAKE) -C $(DOOM_GENERIC_SYSTEM2_ROOT) -f Makefile \
+		CC=$(CC) \
+		OBJDIR=$(abspath $(BUILD)/user/doomgeneric-system2) \
+		OUTPUT=$(abspath $@) \
+		CRT0=$(abspath $(USER_CRT0)) \
+		DOOMGENERIC_BACKEND='$(DOOM_GENERIC_BACKEND)' \
+		CFLAGS='$(USER_CFLAGS) -DNORMALUNIX -DLINUX -D_DEFAULT_SOURCE \
+		-DVERSITILEOS -DFEATURE_SOUND -I $(abspath $(LIBC_INCLUDE)) \
+		-I $(abspath $(ROOT)/system/include) \
+		-I $(abspath $(DOOM_GENERIC_SYSTEM2_ROOT)) \
+		-include $(abspath $(DOOM_GENERIC_SYSTEM2_ROOT)/doomgeneric_compat.h)' \
+		LIBS='-L$(abspath $(BUILD)/libc) \
+		-L$(abspath $(ROOT)/system/lib) -lc'
+else ifneq ($(strip $(DOOM_SOURCE_TREE_AVAILABLE)),)
 $(SYSTEM2_DOOM): $(DOOM_SOURCES) $(DOOM_PLATFORM_SOURCES) $(DOOM_HEADERS) \
 	$(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS)
 	mkdir -p $(SYSTEM2_BIN)
@@ -755,6 +800,9 @@ run: iso
 	qemu-system-x86_64 \
 		-m 1G \
 		-cdrom $(ISO) \
+		-audiodev $(QEMU_AUDIO_BACKEND),id=audio \
+		-device intel-hda \
+		-device hda-output,audiodev=audio \
 		-netdev user,id=net0 \
 		-device e1000,netdev=net0 \
 		-boot d 
@@ -764,6 +812,9 @@ run-debug: iso
 	qemu-system-x86_64 \
 		-m 1G \
 		-cdrom $(ISO) \
+		-audiodev $(QEMU_AUDIO_BACKEND),id=audio \
+		-device intel-hda \
+		-device hda-output,audiodev=audio \
 		-netdev user,id=net0 \
 		-device e1000,netdev=net0 \
 		-boot d \
@@ -784,6 +835,9 @@ run-disk: iso
 		-cdrom $(ISO) \
 		-drive file=disk.img,format=raw,if=ide,snapshot=off \
 		-drive file=disk2.img,format=raw,if=ide,snapshot=off \
+		-audiodev $(QEMU_AUDIO_BACKEND),id=audio \
+		-device intel-hda \
+		-device hda-output,audiodev=audio \
 		-netdev user,id=net0 \
 		-device e1000,netdev=net0 \
 		-boot order=d \

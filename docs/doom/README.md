@@ -1,8 +1,11 @@
 # Doom on VeRsitileOS
 
 The classic Doom engine is built as `/bin/doom` with VeRsitileOS video,
-keyboard, mouse, timing, filesystem, and process adapters. From the terminal,
-run it with a user-supplied IWAD:
+keyboard, mouse, timing, filesystem, process, and Intel HD Audio adapters.
+Launch **Doom** from the desktop Apps menu to open it in a draggable,
+windowed display. Use the window's close button to return to the desktop.
+
+To select a user-supplied IWAD, run the game with:
 
 ```text
 doom -iwad /path/to/doom2.wad
@@ -17,16 +20,15 @@ when a mouse device is available. You can also select an IWAD explicitly:
 doom -iwad /usr/share/doom/freedoom2.wad
 ```
 
-Launch Doom from the terminal with `/bin/doom`.
-
 The engine looks for standard IWAD filenames in `/usr/share/doom` when
 `-iwad` is omitted. Other IWADs can be supplied with `-iwad` if legally
 obtained. The included FreeDoom game data is distributed under the BSD
 license reproduced in `/usr/share/doom/COPYING.FREEDOOM`.
 
-This initial port uses Doom's software renderer and VeRsitileOS framebuffer
-blits. Audio output and multiplayer networking are not implemented; game
-sound is disabled.
+This port uses Doom's software renderer and VeRsitileOS framebuffer blits.
+Sound effects are mixed in software and played through an initialized Intel
+HD Audio controller. MIDI music and multiplayer networking are not
+implemented.
 
 The source and its included license are in
 [`port/DOOM-master`](../../port/DOOM-master/). Preserve the upstream license

@@ -40,6 +40,7 @@
 #include "virtio_pci.h"
 #include "virtio_blk.h"
 #include "virtio_input.h"
+#include "hda.h"
 
 const char kernel_version[] = KERNEL_VERSION "\n";
 
@@ -711,6 +712,8 @@ void kmain(void)
         serial_log(SERIAL_LOG_WARN, "PCI enumeration failed");
     if (pci_is_initialized())
     {
+        if (!hda_audio_probe())
+            serial_log(SERIAL_LOG_WARN, "Intel HD Audio probe failed");
         if (!intel8265_probe())
             serial_log(SERIAL_LOG_WARN, "Intel 8265 Wi-Fi probe failed");
         else if (intel8265_device_count())

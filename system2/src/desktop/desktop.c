@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -89,9 +90,11 @@ static uint32_t cursor_hotspot_x;
 static uint32_t cursor_hotspot_y;
 static uint32_t *cursor_pixels;
 static uint32_t previous_mouse_buttons;
+static bool cursor_visible;
 static bool apps_menu_open;
 static bool setup_program_available;
 static bool setup_transition_pending;
+static uint64_t doom_process;
 static bool lock_screen_active;
 static bool lock_scroll_dragging;
 static auth_user_t login_accounts[DESKTOP_LOGIN_ACCOUNT_LIMIT];
@@ -115,6 +118,9 @@ static uint32_t *backbuffer;
 static dirty_rect_t dirty_rects[DESKTOP_MAX_DIRTY_RECTS];
 static uint32_t dirty_rect_count;
 static dirty_rect_t drawing_clip;
+
+static bool render_dirty(void);
+static void discard_mouse_events(void);
 
 static void report_error(const char *message)
 {
@@ -1011,6 +1017,61 @@ static void open_setup(void)
     open_app(WINDOW_SETUP, "/bin/setup");
 }
 
+static void open_doom(void)
+{
+    if (doom_process)
+        return;
+
+    apps_menu_open = false;
+    discard_mouse_events();
+    cursor_visible = false;
+    mark_dirty(0, 0, screen_width, screen_height);
+    if (!render_dirty())
+    {
+        cursor_visible = true;
+        return;
+    }
+
+    char argument[40];
+    int argument_length = snprintf(
+        argument, sizeof(argument), "--mouse=%u,%u", cursor_x, cursor_y);
+    if (argument_length < 0 ||
+        (size_t)argument_length >= sizeof(argument))
+    {
+        cursor_visible = true;
+        mark_dirty(0, 0, screen_width, screen_height);
+        (void)render_dirty();
+        report_error("desktop: cannot prepare Doom window position\n");
+        return;
+    }
+
+    int64_t pid = os_spawn_elf_command("/bin/doom", argument);
+    if (pid < 0)
+    {
+        cursor_visible = true;
+        mark_dirty(0, 0, screen_width, screen_height);
+        (void)render_dirty();
+        report_error("desktop: could not start Doom\n");
+        return;
+    }
+    doom_process = (uint64_t)pid;
+}
+
+static bool doom_is_running(void)
+{
+    if (!doom_process)
+        return false;
+    int64_t active = os_task_active(doom_process);
+    if (active > 0)
+        return true;
+    if (active < 0)
+        report_error("desktop: could not check Doom process state\n");
+    doom_process = 0;
+    cursor_visible = true;
+    mark_dirty(0, 0, screen_width, screen_height);
+    return false;
+}
+
 static void close_window(uint32_t id);
 
 static bool path_exists(const char *path)
@@ -1360,6 +1421,9 @@ static void draw_window(uint32_t id, window_rect_t rect)
 
 static void draw_cursor(void)
 {
+    if (!cursor_visible)
+        return;
+
     int32_t left = (int32_t)cursor_x - (int32_t)cursor_hotspot_x;
     int32_t top = (int32_t)cursor_y - (int32_t)cursor_hotspot_y;
     for (uint32_t row = 0; row < cursor_height; row++)
@@ -1658,16 +1722,22 @@ static void draw_scene(dirty_rect_t clip)
 
     if (apps_menu_open)
     {
-        fill_rect(64, DESKTOP_TOPBAR_HEIGHT, 176, 78, DESKTOP_COLOR_BLACK);
-        fill_rect(66, DESKTOP_TOPBAR_HEIGHT + 2, 172, 74,
+        uint32_t row_height = font_height + 8;
+        uint32_t menu_rows = setup_program_available ? 3 : 2;
+        uint32_t menu_height = 30 + row_height * menu_rows;
+        fill_rect(64, DESKTOP_TOPBAR_HEIGHT, 176, menu_height,
+                  DESKTOP_COLOR_BLACK);
+        fill_rect(66, DESKTOP_TOPBAR_HEIGHT + 2, 172, menu_height - 4,
                   DESKTOP_COLOR_WHITE);
         /* highlighted (inverted) menu item */
         fill_rect(66, DESKTOP_TOPBAR_HEIGHT + 4, 172, font_height + 8,
                   DESKTOP_COLOR_BLACK);
         draw_text(76, DESKTOP_TOPBAR_HEIGHT + 8, "Terminal",
                   DESKTOP_COLOR_WHITE);
+        draw_text(76, DESKTOP_TOPBAR_HEIGHT + 8 + row_height, "Doom",
+                  DESKTOP_COLOR_BLACK);
         if (setup_program_available)
-            draw_text(76, DESKTOP_TOPBAR_HEIGHT + 8 + font_height + 8,
+            draw_text(76, DESKTOP_TOPBAR_HEIGHT + 8 + row_height * 2,
                       "Setup", DESKTOP_COLOR_BLACK);
     }
 
@@ -1938,7 +2008,7 @@ static void handle_click(uint32_t x, uint32_t y)
         else if (x < 144)
         {
             apps_menu_open = !apps_menu_open;
-            mark_dirty(60, 0, 190, 120);
+            mark_dirty(60, 0, 190, 144);
         }
         else
             apps_menu_open = false;
@@ -1946,17 +2016,24 @@ static void handle_click(uint32_t x, uint32_t y)
     }
     if (apps_menu_open)
     {
+        uint32_t row_height = font_height + 8;
+        uint32_t menu_rows = setup_program_available ? 3 : 2;
+        uint32_t menu_height = 30 + row_height * menu_rows;
         if (x >= 64 && x < 240 &&
             y >= DESKTOP_TOPBAR_HEIGHT &&
-            y < DESKTOP_TOPBAR_HEIGHT + 78)
+            y < DESKTOP_TOPBAR_HEIGHT + menu_height)
         {
-            if (y < DESKTOP_TOPBAR_HEIGHT + font_height + 12)
+            uint32_t row = y > DESKTOP_TOPBAR_HEIGHT + 4
+                ? (y - DESKTOP_TOPBAR_HEIGHT - 4) / row_height : 0;
+            if (row == 0)
                 open_terminal();
-            else if (setup_program_available)
+            else if (row == 1)
+                open_doom();
+            else if (row == 2 && setup_program_available)
                 open_setup();
         }
         apps_menu_open = false;
-        mark_dirty(60, 0, 190, 120);
+        mark_dirty(60, 0, 190, menu_height + DESKTOP_TOPBAR_HEIGHT);
         return;
     }
 
@@ -2204,7 +2281,11 @@ static void handle_mouse(void)
         }
         if ((events[i].buttons & 1U) &&
             !(previous_mouse_buttons & 1U))
+        {
             handle_click(cursor_x, cursor_y);
+            if (doom_process)
+                return;
+        }
         previous_mouse_buttons = events[i].buttons;
     }
 }
@@ -2269,6 +2350,7 @@ int main(void)
 
     cursor_x = screen_width / 2;
     cursor_y = screen_height / 2;
+    cursor_visible = true;
     setup_program_available = path_exists("/bin/setup");
     if (setup_program_available)
     {
@@ -2296,6 +2378,18 @@ int main(void)
         }
         if (!graphical)
         {
+            if (doom_process)
+            {
+                int64_t active = os_task_active(doom_process);
+                if (active > 0 &&
+                    os_terminate_child(doom_process) < 0)
+                    report_error("desktop: could not stop Doom for TTY switch\n");
+                else
+                {
+                    doom_process = 0;
+                    cursor_visible = true;
+                }
+            }
             display_visible = false;
             poll_app_output();
             finish_initial_setup_if_ready();
@@ -2309,7 +2403,18 @@ int main(void)
             mark_dirty(0, 0, screen_width, screen_height);
         }
 
+        if (doom_is_running())
+        {
+            yield();
+            continue;
+        }
+
         handle_mouse();
+        if (doom_process)
+        {
+            yield();
+            continue;
+        }
         focus_hovered_window();
         handle_keyboard();
         poll_app_output();
