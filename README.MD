@@ -6,16 +6,14 @@
   <img src="https://img.shields.io/badge/Shell_Script-4EAA25?style=for-the-badge&logo=gnu-bash&logoColor=white" alt="Shell Script" />
   <img src="https://img.shields.io/badge/Linux-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux" />
   <img src="https://img.shields.io/badge/Drms(Nvidia,Amd,Intel)-BETA-red?style=for-the-badge" alt="Beta ( not stable )" />
-  <img src="https://img.shields.io/badge/build-5.1.7-green?style=for-the-badge" alt="Build 5.1.7" />
+  <img src="https://img.shields.io/badge/build-5.1.8 Beta-green?style=for-the-badge" alt="Build 5.1.7 Beta" />
 </p>
 
 VeRsitile OS its an operating system build using C and Assembly ( soon rust too ) As a lightweight Operating system whit the only needed drivers for input and output.
 
-This is a hobbyist os ( for new ) But i hope it will go viral ( i hope thats what i say )
+This is a Half-full Unix system (  basicly i build half of it :)  )
 
-I started os deving since i was 10 like at 10 i started learning C and a bit of assembly to get at least a bootable disk ( 512kb boot.asm ) to see if i can build it. and surprize it worked well just a simple hello word.
-
-The os has right new some large drivers including drms for nvidia amd intel gpu's and some low probe drivers for them but not a full driver.
+The os has right new some large drivers including drms for nvidia amd intel gpu's and some low probe drivers for them but not a full driver. or like shaders
 so its in beta work. for at least 5-10 years
 
 Security its also beta but some way some how added it took me some time but at least even a small security code here is wellcomed. 

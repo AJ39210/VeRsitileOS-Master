@@ -9,19 +9,25 @@
 #include <os/gui.h>
 #include "common.h"
 
-int main(void)
+static int list_commands(
+    const char *path,
+    const char *heading,
+    bool *found
+)
 {
     os_directory_request_t request = { .capacity = 8 };
     os_directory_entry_t entries[8];
-    memcpy(request.path, "/bin", sizeof("/bin"));
-    put_text("Commands in /bin:\n");
-    bool found = false;
+    size_t path_length = strlen(path);
+    if (path_length >= sizeof(request.path))
+        return 1;
+    memcpy(request.path, path, path_length + 1);
+    put_text(heading);
     for (;;)
     {
         int64_t count = os_readdir(&request, entries);
         if (count < 0)
         {
-            put_text("help: could not read /bin\n");
+            put_text("help: could not read command directory\n");
             return 1;
         }
         for (int64_t i = 0; i < count; i++)
@@ -31,13 +37,22 @@ int main(void)
             put_text("  ");
             put_text(entries[i].name);
             put_text("\n");
-            found = true;
+            *found = true;
         }
         request.offset += (uint64_t)count;
         if (count < (int64_t)(sizeof(entries) / sizeof(entries[0])))
             break;
         yield();
     }
+    return 0;
+}
+
+int main(void)
+{
+    bool found = false;
+    if (list_commands("/bin", "Commands in /bin:\n", &found) ||
+        list_commands("/sbin", "Commands in /sbin:\n", &found))
+        return 1;
     if (!found)
         put_text("  (no commands found)\n");
     return 0;

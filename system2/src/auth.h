@@ -66,5 +66,6 @@ bool auth_ensure_root(const char *password);
 bool auth_delete_user(const char *name);
 bool auth_delete_group(const char *name);
 bool auth_recover_databases(void);
+bool auth_migrate_legacy_passwd(void);
 
 #endif

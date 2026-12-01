@@ -34,5 +34,7 @@ typedef struct
 
 bool acpi_init(uint64_t rsdp_physical, uint64_t hhdm_offset);
 const acpi_madt_info_t *acpi_get_madt(void);
+bool acpi_power_off(void);
+__attribute__((noreturn)) void acpi_reboot(void);
 
 #endif

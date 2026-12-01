@@ -294,7 +294,8 @@ static bool write_settings(
     const char *domain,
     const char *desktop,
     const char *user_password,
-    const char *root_password
+    const char *root_password,
+    bool automatic_login
 )
 {
     char user_path[DESKTOP_SIZE];
@@ -330,15 +331,19 @@ static bool write_settings(
         !ensure_directory(home_path))
         return setup_error("could not create required settings directories");
 
-    char line[DESKTOP_SIZE];
+    char line[DESKTOP_SIZE + 96];
     int line_length = snprintf(line, sizeof(line), "%s\n", hostname);
     if (line_length <= 0 || (size_t)line_length >= sizeof(line))
         return setup_error("hostname setting is too long");
     if (!write_config("/etc/system/host", line))
         return setup_error("could not write /etc/system/host");
-    line_length = snprintf(line, sizeof(line), "%s\n", desktop);
+    line_length = snprintf(
+        line,
+        sizeof(line),
+        "Name=NT Desktop\nWM=NT Window manager\nEnvironment=%s\n",
+        desktop);
     if (line_length <= 0 || (size_t)line_length >= sizeof(line))
-        return setup_error("desktop setting is too long");
+        return setup_error("desktop identity settings are too long");
     if (!write_config("/etc/system/desktop", line))
         return setup_error("could not write /etc/system/desktop");
     if (!auth_ensure_root(root_password))
@@ -364,12 +369,19 @@ static bool write_settings(
         os_chmod("/sbin/su", 04755) < 0 ||
         os_chmod("/sbin/passwd", 04755) < 0)
         return setup_error("could not enable the privileged account tools");
-    line_length = snprintf(line, sizeof(line), "%s\n", domain);
-    if (line_length <= 0 || (size_t)line_length >= sizeof(line))
-        return setup_error("domain setting is too long");
     if (!write_config(user_path, user_contents))
         return setup_error("could not write the user settings file");
-    if (!write_config("/etc/system/domain", line))
+    line_length = snprintf(
+        line,
+        sizeof(line),
+        "%s\n",
+        automatic_login ? username : "disabled");
+    if (line_length <= 0 || (size_t)line_length >= sizeof(line) ||
+        !write_config("/etc/system/autologin", line))
+        return setup_error("could not write the automatic-login setting");
+    line_length = snprintf(line, sizeof(line), "%s\n", domain);
+    if (line_length <= 0 || (size_t)line_length >= sizeof(line) ||
+        !write_config("/etc/system/domain", line))
         return setup_error("could not write /etc/system/domain");
     return true;
 }
@@ -429,9 +441,9 @@ static int add_user_again(void)
 
 int main(void)
 {
-    if (!auth_recover_databases())
+    if (!auth_recover_databases() || !auth_migrate_legacy_passwd())
     {
-        write_text("setup: could not recover account databases\n");
+        write_text("setup: could not recover or migrate account databases\n");
         return 1;
     }
     if (setup_is_complete())
@@ -441,8 +453,10 @@ int main(void)
     char username[USERNAME_SIZE] = {0};
     char domain[DOMAIN_SIZE] = {0};
     char desktop[DESKTOP_SIZE] = {0};
+    char auto_login_choice[8] = {0};
     char user_password[AUTH_PASSWORD_MAX + 1] = {0};
     char root_password[AUTH_PASSWORD_MAX + 1] = {0};
+    bool automatic_login;
 
     write_text("VeRsitileOS first-time setup\n");
     if (!read_value("Computer name: ", hostname, sizeof(hostname)) ||
@@ -472,6 +486,20 @@ int main(void)
         write_text("setup: invalid domain name\n");
         return 1;
     }
+    if (!read_value(
+            "Enable automatic login? [y/n]: ",
+            auto_login_choice,
+            sizeof(auto_login_choice)) ||
+        (strcmp(auto_login_choice, "y") != 0 &&
+         strcmp(auto_login_choice, "Y") != 0 &&
+         strcmp(auto_login_choice, "n") != 0 &&
+         strcmp(auto_login_choice, "N") != 0))
+    {
+        write_text("setup: answer y or n for automatic login\n");
+        return 1;
+    }
+    automatic_login = auto_login_choice[0] == 'y' ||
+        auto_login_choice[0] == 'Y';
     if (!detect_desktop(desktop))
     {
         write_text("setup: could not detect the desktop environment\n");
@@ -485,7 +513,8 @@ int main(void)
             domain,
             desktop,
             user_password,
-            root_password))
+            root_password,
+            automatic_login))
     {
         memset(user_password, 0, sizeof(user_password));
         memset(root_password, 0, sizeof(root_password));

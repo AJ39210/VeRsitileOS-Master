@@ -8,6 +8,8 @@
 #include <os/gui.h>
 #include <unistd.h>
 
+#include "../auth.h"
+
 #define LINE_SIZE 256
 #define COLOR_DEFAULT 0x00E6EDF3
 #define COLOR_GREEN 0x0040FF40
@@ -1431,8 +1433,37 @@ static void report_system_identity(void)
         watchdog_heartbeat();
         if (!config_value(
                 systemd_config_path, settings[i].key,
-                value_path, sizeof(value_path)) ||
-            !read_setting(value_path, value, sizeof(value)))
+                value_path, sizeof(value_path)))
+        {
+            status_message(
+                STATUS_ERROR, COLOR_RED, "[FAILED] ",
+                "%s identity setting unavailable: %s",
+                settings[i].label, settings[i].key);
+            continue;
+        }
+        if (strcmp(settings[i].key, "Desktop") == 0)
+        {
+            char window_manager[LINE_SIZE];
+            if (!config_value(
+                    value_path, "Name", value, sizeof(value)) ||
+                !config_value(
+                    value_path, "WM",
+                    window_manager, sizeof(window_manager)))
+            {
+                status_message(
+                    STATUS_ERROR, COLOR_RED, "[FAILED] ",
+                    "Desktop identity config is missing Name or WM");
+                continue;
+            }
+            status_message(
+                STATUS_OK, COLOR_GREEN, "[  OK  ] ",
+                "Desktop: %s", value);
+            status_message(
+                STATUS_OK, COLOR_GREEN, "[  OK  ] ",
+                "Window manager: %s", window_manager);
+            continue;
+        }
+        if (!read_setting(value_path, value, sizeof(value)))
         {
             status_message(
                 STATUS_ERROR, COLOR_RED, "[FAILED] ",
@@ -1630,36 +1661,10 @@ static bool first_time_setup_complete(void)
         !account_error && !password_error && !group_error;
 }
 
-static void run_first_time_setup(void)
-{
-    if (first_time_setup_complete())
-        return;
-
-    for (;;)
-    {
-        status_info("starting first-time system setup");
-        int64_t pid = os_spawn_elf("/bin/setup");
-        if (pid < 0)
-            status_failed("first-time setup could not start; retrying");
-        else
-        {
-            while (os_task_active((uint64_t)pid) > 0)
-                systemd_yield();
-            if (first_time_setup_complete())
-            {
-                status_ok("first-time system setup completed");
-                return;
-            }
-            status_warning("setup is incomplete; starting it again");
-        }
-        for (uint32_t i = 0; i < 1000; i++)
-            systemd_yield();
-    }
-}
-
-static void run_terminal(void)
+static void run_sessions(void)
 {
     char terminal_path[LINE_SIZE];
+    char desktop_path[LINE_SIZE];
     if (!config_value(
             systemd_config_path, "Terminal",
             terminal_path, sizeof(terminal_path)))
@@ -1668,25 +1673,75 @@ static void run_terminal(void)
         for (;;)
             systemd_yield();
     }
+    if (!config_value(
+            systemd_config_path, "DesktopProgram",
+            desktop_path, sizeof(desktop_path)))
+    {
+        status_failed("DesktopProgram path is not configured in main.cfg");
+        for (;;)
+            systemd_yield();
+    }
 
+    int64_t desktop_pid = -1;
+    int64_t terminal_pid = -1;
+    uint32_t desktop_retry = 0;
+    uint32_t terminal_retry = 0;
+    bool waiting_for_setup_reported = false;
     for (;;)
     {
-        if (os_console_clear() < 0)
-            status_failed("could not clear the console before starting Terminal");
+        if (desktop_pid > 0 &&
+            os_task_active((uint64_t)desktop_pid) <= 0)
+        {
+            status_warning("Desktop exited; restarting");
+            desktop_pid = -1;
+        }
+        if (terminal_pid > 0 &&
+            os_task_active((uint64_t)terminal_pid) <= 0)
+        {
+            status_warning("TTY1 terminal exited; restarting");
+            terminal_pid = -1;
+        }
 
-        int64_t pid = os_spawn_elf(terminal_path);
-        if (pid < 0)
+        if (desktop_pid < 0 && !desktop_retry)
         {
-            status_failed("Terminal could not start; retrying");
+            desktop_pid = os_spawn_elf(desktop_path);
+            if (desktop_pid < 0)
+            {
+                status_failed("Desktop could not start; retrying");
+                desktop_pid = -1;
+                desktop_retry = 1000;
+            }
         }
-        else
+
+        if (desktop_pid > 0 && terminal_pid < 0 &&
+            !terminal_retry && first_time_setup_complete())
         {
-            while (os_task_active((uint64_t)pid) > 0)
-                systemd_yield();
-            status_warning("Terminal exited; restarting");
+            if (!waiting_for_setup_reported)
+            {
+                status_ok("first-time setup completed");
+                waiting_for_setup_reported = true;
+            }
+            terminal_pid = os_spawn_tty_command(
+                terminal_path, "--login");
+            if (terminal_pid < 0)
+            {
+                status_failed("TTY1 terminal could not start; retrying");
+                terminal_pid = -1;
+                terminal_retry = 1000;
+            }
         }
-        for (uint32_t i = 0; i < 1000; i++)
-            systemd_yield();
+        else if (desktop_pid > 0 && terminal_pid < 0 &&
+                 !waiting_for_setup_reported)
+        {
+            status_info("waiting for graphical first-time setup");
+            waiting_for_setup_reported = true;
+        }
+
+        if (desktop_retry)
+            desktop_retry--;
+        if (terminal_retry)
+            terminal_retry--;
+        systemd_yield();
     }
 }
 
@@ -1754,7 +1809,23 @@ int main(int argc, char **argv)
     else
         status_info("systemd log directory is not configured in main.cfg");
 
-    run_first_time_setup();
-    status_ok("starting terminal");
-    run_terminal();
+    bool account_databases_ready = true;
+    if (watchdog_seconds &&
+        os_systemd_watchdog(60) < 0)
+        account_databases_ready = false;
+    if (account_databases_ready &&
+        (!auth_recover_databases() || !auth_migrate_legacy_passwd()))
+        account_databases_ready = false;
+    if (watchdog_seconds &&
+        os_systemd_watchdog(watchdog_seconds) < 0)
+        account_databases_ready = false;
+    if (!account_databases_ready)
+    {
+        status_failed("could not recover or migrate account databases");
+        for (;;)
+            systemd_yield();
+    }
+
+    status_ok("starting desktop and TTY1 sessions");
+    run_sessions();
 }

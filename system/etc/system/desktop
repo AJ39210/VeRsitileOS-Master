@@ -1,1 +1,3 @@
-Terminal based ( WM = n DE = n )
+Name=NT Desktop
+WM=NT Window manager
+Environment=NT Desktop

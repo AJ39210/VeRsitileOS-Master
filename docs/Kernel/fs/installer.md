@@ -12,6 +12,8 @@ The kernel installer independently checks the device, request values, and confir
 
 After confirmation, the installer formats the selected disk and extracts `/system/install/rootfs.tar` into its ext2 system-root partition. Both boot modes place the kernel and `limine.conf` on a FAT32 partition and pass `root=VeRsitileOS`, so the kernel selects the ext2 system root. The archive is generated from `system2/` by `make -C Kernel rootfs`; application sources and headers are excluded, and the live `install` command is not copied into the installed system.
 
+In graphical mode, installation runs as a synchronous kernel operation, so desktop input and window updates pause until it returns. The kernel draws a live progress panel over the current display during the operation, including the percentage, estimated remaining time, and current status, then restores the covered desktop area when installation completes or fails. The terminal also receives the progress output for its scrollback.
+
 ## Live update and boot repair
 
 The ISO-only `update-disk` and `repair-bootloader` commands are available from the live system; they are not built into the installed `system2/` image. Both commands list mounted VeRsitileOS roots under `/mnt`, require the exact root path to be selected, and require typing `UPDATE <root-path>` or `REPAIR <root-path>` before writing.
@@ -44,7 +46,7 @@ The disk must have at least 395,297 sectors (about 193 MiB) for the ESP and mini
 
 After installation, boot the installed system and run `setup` from the terminal. Setup asks for a computer name, username, and local domain (it appends `.dom` when omitted). It detects the first ELF executable under `/etc/xsession`; when none is present, it records `Unknown / terminal`.
 
-Once confirmed, setup writes the hostname to `/etc/system/host`, the domain to `/etc/system/domain`, and the selected desktop to `/etc/system/desktop`. It creates `/etc/system/users/<username>` and `/home/<username>`. The final prompt can remove `/bin/setup` from the installed ext2 filesystem.
+Once confirmed, setup writes the hostname to `/etc/system/host`, the domain to `/etc/system/domain`, and the desktop identity (`Name`, `WM`, and detected `Environment`) to `/etc/system/desktop`. It creates `/etc/system/users/<username>` and `/home/<username>`. The final prompt can remove `/bin/setup` from the installed ext2 filesystem.
 
 ## Host-side validation
 

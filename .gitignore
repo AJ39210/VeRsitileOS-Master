@@ -35,4 +35,5 @@ dev.md
 /sysroot/
 /tmp/
 /Kernel/disk.img
+/Kernel/disk2.img
 /system/install/rootfs.tar

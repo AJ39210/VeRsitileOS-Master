@@ -83,13 +83,10 @@ int main(void)
             output_text("terminal: could not read shell output\n");
             return 1;
         }
-        if (count > 0)
+        if (count > 0 && relay_output(buffer, (size_t)count))
         {
-            if (relay_output(buffer, (size_t)count))
-            {
-                output_text("terminal: could not relay shell output\n");
-                return 1;
-            }
+            output_text("terminal: could not relay shell output\n");
+            return 1;
         }
         yield();
     }

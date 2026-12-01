@@ -1393,7 +1393,7 @@ struct test_entry {
     test_function_t function;
 };
 
-bool tests_run(void)
+bool tests_run(test_progress_callback_t progress_callback)
 {
     static const struct test_entry tests[] = {
         { "Physical Memory Manager", test_pmm },
@@ -1434,6 +1434,8 @@ bool tests_run(void)
         }
 
         serial_log(SERIAL_LOG_INFO, "TEST PASSED");
+        if (progress_callback)
+            progress_callback((uint32_t)(i + 1), (uint32_t)total);
     }
 
     serial_log(SERIAL_LOG_INFO, "================================");

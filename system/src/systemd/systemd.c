@@ -1431,8 +1431,37 @@ static void report_system_identity(void)
         watchdog_heartbeat();
         if (!config_value(
                 systemd_config_path, settings[i].key,
-                value_path, sizeof(value_path)) ||
-            !read_setting(value_path, value, sizeof(value)))
+                value_path, sizeof(value_path)))
+        {
+            status_message(
+                STATUS_ERROR, COLOR_RED, "[FAILED] ",
+                "%s identity setting unavailable: %s",
+                settings[i].label, settings[i].key);
+            continue;
+        }
+        if (strcmp(settings[i].key, "Desktop") == 0)
+        {
+            char window_manager[LINE_SIZE];
+            if (!config_value(
+                    value_path, "Name", value, sizeof(value)) ||
+                !config_value(
+                    value_path, "WM",
+                    window_manager, sizeof(window_manager)))
+            {
+                status_message(
+                    STATUS_ERROR, COLOR_RED, "[FAILED] ",
+                    "Desktop identity config is missing Name or WM");
+                continue;
+            }
+            status_message(
+                STATUS_OK, COLOR_GREEN, "[  OK  ] ",
+                "Desktop: %s", value);
+            status_message(
+                STATUS_OK, COLOR_GREEN, "[  OK  ] ",
+                "Window manager: %s", window_manager);
+            continue;
+        }
+        if (!read_setting(value_path, value, sizeof(value)))
         {
             status_message(
                 STATUS_ERROR, COLOR_RED, "[FAILED] ",
@@ -1583,9 +1612,10 @@ static void systemd_yield(void)
     yield();
 }
 
-static void run_terminal(void)
+static void run_sessions(void)
 {
     char terminal_path[LINE_SIZE];
+    char desktop_path[LINE_SIZE];
     if (!config_value(
             systemd_config_path, "Terminal",
             terminal_path, sizeof(terminal_path)))
@@ -1594,25 +1624,60 @@ static void run_terminal(void)
         for (;;)
             systemd_yield();
     }
+    if (!config_value(
+            systemd_config_path, "DesktopProgram",
+            desktop_path, sizeof(desktop_path)))
+    {
+        status_failed("DesktopProgram path is not configured in main.cfg");
+        for (;;)
+            systemd_yield();
+    }
 
+    int64_t terminal_pid = -1;
+    int64_t desktop_pid = -1;
+    uint32_t terminal_retry = 0;
+    uint32_t desktop_retry = 0;
     for (;;)
     {
-        if (os_console_clear() < 0)
-            status_failed("could not clear the console before starting Terminal");
+        if (terminal_pid > 0 &&
+            os_task_active((uint64_t)terminal_pid) <= 0)
+        {
+            status_warning("TTY1 terminal exited; restarting");
+            terminal_pid = -1;
+        }
+        if (desktop_pid > 0 &&
+            os_task_active((uint64_t)desktop_pid) <= 0)
+        {
+            status_warning("Desktop exited; restarting");
+            desktop_pid = -1;
+        }
 
-        int64_t pid = os_spawn_elf(terminal_path);
-        if (pid < 0)
+        if (terminal_pid < 0 && !terminal_retry)
         {
-            status_failed("Terminal could not start; retrying");
+            terminal_pid = os_spawn_elf(terminal_path);
+            if (terminal_pid < 0)
+            {
+                status_failed("TTY1 terminal could not start; retrying");
+                terminal_pid = -1;
+                terminal_retry = 1000;
+            }
         }
-        else
+        if (desktop_pid < 0 && !desktop_retry)
         {
-            while (os_task_active((uint64_t)pid) > 0)
-                systemd_yield();
-            status_warning("Terminal exited; restarting");
+            desktop_pid = os_spawn_elf(desktop_path);
+            if (desktop_pid < 0)
+            {
+                status_failed("Desktop could not start; retrying");
+                desktop_pid = -1;
+                desktop_retry = 1000;
+            }
         }
-        for (uint32_t i = 0; i < 1000; i++)
-            systemd_yield();
+
+        if (terminal_retry)
+            terminal_retry--;
+        if (desktop_retry)
+            desktop_retry--;
+        systemd_yield();
     }
 }
 
@@ -1680,6 +1745,6 @@ int main(int argc, char **argv)
     else
         status_info("systemd log directory is not configured in main.cfg");
 
-    status_ok("starting terminal");
-    run_terminal();
+    status_ok("starting TTY1 and graphical desktop sessions");
+    run_sessions();
 }

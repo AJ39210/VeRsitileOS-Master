@@ -148,6 +148,14 @@ enum
     OS_SYS_CONSOLE_CLEAR = 36,
     OS_SYS_CONSOLE_SET_COLOR = 37,
     OS_SYS_CHROOT = 59,
+    OS_SYS_SPAWN_TERMINAL = 60,
+    OS_SYS_READ_TASK_OUTPUT = 61,
+    OS_SYS_WRITE_TERMINAL_INPUT = 62,
+    OS_SYS_TERMINATE_CHILD = 63,
+    OS_SYS_SCREEN_BLIT_BATCH = 64,
+    OS_SYS_DISPLAY_MODE = 65,
+    OS_SYS_POWER_CONTROL = 66,
+    OS_SYS_SPAWN_TTY_COMMAND = 67,
     OS_SYS_SYSTEMD_LOG_CONTROL = 38,
     OS_SYS_SYSTEMD_WATCHDOG = 39,
     OS_SYS_DRAW_BATCH = 40,
@@ -156,6 +164,11 @@ enum
     OS_SYS_NETWORK_INIT = 43,
     OS_SYS_RTC_READ = 44,
     OS_SYS_TIME_MS = 3
+};
+
+enum os_power_action {
+    OS_POWER_ACTION_SHUTDOWN = 1,
+    OS_POWER_ACTION_REBOOT = 2
 };
 
 static inline int64_t os_syscall0(uint64_t number)
@@ -181,6 +194,11 @@ static inline int64_t os_syscall1(uint64_t number, uint64_t first_arg)
         : "memory", "cc"
     );
     return (int64_t)result;
+}
+
+static inline int64_t os_power_control(uint64_t action)
+{
+    return os_syscall1(OS_SYS_POWER_CONTROL, action);
 }
 
 static inline int64_t os_syscall2(
@@ -252,6 +270,11 @@ static inline int64_t os_screen_info(os_screen_info_t *info)
     return os_syscall1(OS_SYS_SCREEN_INFO, (uint64_t)(uintptr_t)info);
 }
 
+static inline int64_t os_display_is_graphical(void)
+{
+    return os_syscall0(OS_SYS_DISPLAY_MODE);
+}
+
 static inline int64_t os_console_clear(void)
 {
     return os_syscall0(OS_SYS_CONSOLE_CLEAR);
@@ -299,6 +322,17 @@ static inline int64_t os_screen_blit(const os_screen_region_t *region)
         OS_SYS_SCREEN_BLIT,
         (uint64_t)(uintptr_t)region
     );
+}
+
+static inline int64_t os_screen_blit_batch(
+    const os_screen_region_t *regions,
+    uint64_t count
+)
+{
+    return os_syscall2(
+        OS_SYS_SCREEN_BLIT_BATCH,
+        (uint64_t)(uintptr_t)regions,
+        count);
 }
 
 static inline int64_t os_screen_read(os_screen_region_t *region)
@@ -370,6 +404,73 @@ static inline int64_t os_read_child_output(void *buffer, uint64_t size)
         OS_SYS_READ_CHILD_OUTPUT,
         (uint64_t)(uintptr_t)buffer,
         size);
+}
+
+static inline int64_t os_spawn_terminal(const char *path)
+{
+        return os_syscall1(
+            OS_SYS_SPAWN_TERMINAL,
+            (uint64_t)(uintptr_t)path);
+}
+
+static inline int64_t os_spawn_tty_command(
+    const char *path,
+    const char *argument
+)
+{
+    os_spawn_command_t request = {0};
+    size_t path_length = 0;
+    while (path && path[path_length] &&
+           path_length < sizeof(request.path) - 1)
+    {
+        request.path[path_length] = path[path_length];
+        path_length++;
+    }
+    if (!path || path[path_length])
+        return -1;
+    size_t argument_length = 0;
+    while (argument && argument[argument_length] &&
+           argument_length < sizeof(request.argument) - 1)
+    {
+        request.argument[argument_length] = argument[argument_length];
+        argument_length++;
+    }
+    if (argument && argument[argument_length])
+        return -1;
+    return os_syscall1(
+        OS_SYS_SPAWN_TTY_COMMAND,
+        (uint64_t)(uintptr_t)&request);
+}
+
+static inline int64_t os_read_task_output(
+        uint64_t pid,
+        void *buffer,
+        uint64_t size
+)
+{
+        return os_syscall3(
+            OS_SYS_READ_TASK_OUTPUT,
+            pid,
+            (uint64_t)(uintptr_t)buffer,
+            size);
+}
+
+static inline int64_t os_write_terminal_input(
+        uint64_t pid,
+        const void *buffer,
+        uint64_t size
+)
+{
+        return os_syscall3(
+            OS_SYS_WRITE_TERMINAL_INPUT,
+            pid,
+            (uint64_t)(uintptr_t)buffer,
+            size);
+}
+
+static inline int64_t os_terminate_child(uint64_t pid)
+{
+        return os_syscall1(OS_SYS_TERMINATE_CHILD, pid);
 }
 
 static inline int64_t os_mouse_read(os_mouse_event_t *events, uint64_t size)

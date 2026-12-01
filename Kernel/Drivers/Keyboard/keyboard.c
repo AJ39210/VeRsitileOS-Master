@@ -4,6 +4,7 @@
 #include "xhci.h"
 #include "virtio_input.h"
 #include "panic.h"
+#include "serial.h"
 
 /*
  * PS/2 Set 1 keyboard driver.
@@ -25,6 +26,8 @@ static bool left_shift = false;
 static bool right_shift = false;
 static bool left_control = false;
 static bool right_control = false;
+static bool left_alt = false;
+static bool right_alt = false;
 static bool caps_lock = false;
 static bool sysrq_pressed = false;
 static bool extended = false;
@@ -37,6 +40,11 @@ static bool shift_active(void)
 static bool control_active(void)
 {
     return left_control || right_control;
+}
+
+static bool alt_active(void)
+{
+    return left_alt || right_alt;
 }
 
 /* US QWERTY layout */
@@ -127,6 +135,8 @@ static void buffer_push(char c)
 
 static void event_push(keyboard_event_t event)
 {
+    if (!serial_console_is_graphical())
+        return;
     uint16_t next = (event_head + 1) % KEYBOARD_EVENT_BUFFER_SIZE;
 
     if (next == event_tail)
@@ -147,6 +157,8 @@ void keyboard_init(void)
     right_shift = false;
     left_control = false;
     right_control = false;
+    left_alt = false;
+    right_alt = false;
     caps_lock = false;
     sysrq_pressed = false;
     extended = false;
@@ -182,6 +194,35 @@ void keyboard_handle_scancode(uint8_t scancode)
             .extended = is_extended
         };
         event_push(event);
+        return;
+    }
+
+    if (code == 0x38)
+    {
+        if (is_extended)
+            right_alt = !released;
+        else
+            left_alt = !released;
+        extended = false;
+
+        keyboard_event_t event = {
+            .scancode = code,
+            .character = 0,
+            .pressed = !released,
+            .shift = shift_active(),
+            .caps_lock = caps_lock,
+            .extended = is_extended
+        };
+        event_push(event);
+        return;
+    }
+
+    if (!is_extended && !released && control_active() && alt_active() &&
+        (code == 0x3B || code == 0x3C))
+    {
+        serial_console_set_graphical(code == 0x3C);
+        event_head = event_tail = 0;
+        buffer_head = buffer_tail = 0;
         return;
     }
 
@@ -292,12 +333,15 @@ process_key:
     };
     event_push(event);
 
-    if (c)
+    if (c && !serial_console_is_graphical())
         buffer_push(c);
 }
 
 bool keyboard_has_input(void)
 {
+    if (serial_console_is_graphical())
+        return false;
+    serial_console_sync_display();
     keyboard_poll();
     return buffer_head != buffer_tail;
 }

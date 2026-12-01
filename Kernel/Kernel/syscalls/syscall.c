@@ -4,6 +4,7 @@
 
 #include "idt.h"
 #include "installer.h"
+#include "acpi.h"
 #include "drm.h"
 #include "heap.h"
 #include "keyboard.h"
@@ -28,6 +29,7 @@
 #define SYSCALL_READDIR_MAX 8
 #define SYSCALL_SCREEN_MAX_BYTES (64 * 1024 * 1024)
 #define SYSCALL_DRAW_BATCH_MAX 128
+#define SYSCALL_SCREEN_BLIT_BATCH_MAX 16
 
 extern void syscall_stub(void);
 
@@ -224,27 +226,6 @@ static int64_t syscall_read(
     if (!task_user_range_valid(buffer, size, true))
         return -SYSCALL_EFAULT;
 
-    if (descriptor == 0)
-    {
-        uint64_t received = 0;
-        while (received < size && keyboard_has_input())
-        {
-            char character = keyboard_getchar();
-            if (!task_copy_to_user(
-                    buffer + received,
-                    &character,
-                    sizeof(character)))
-            {
-                return received
-                    ? (int64_t)received
-                    : -SYSCALL_EFAULT;
-            }
-            received++;
-        }
-
-        return received ? (int64_t)received : -SYSCALL_EAGAIN;
-    }
-
     return task_read_file(descriptor, buffer, size);
 }
 
@@ -394,6 +375,8 @@ static int64_t syscall_draw(uint64_t user_command)
             user_command,
             sizeof(command)))
         return -SYSCALL_EFAULT;
+    if (!serial_console_is_graphical())
+        return 0;
     return syscall_execute_draw(&command);
 }
 
@@ -421,6 +404,9 @@ static int64_t syscall_draw_batch(uint64_t user_commands, uint64_t count)
             return -SYSCALL_EINVAL;
     }
 
+    if (!serial_console_is_graphical())
+        return 0;
+
     vesa_draw_batch_begin();
     int64_t result = 0;
     for (uint64_t i = 0; i < count; i++)
@@ -433,89 +419,132 @@ static int64_t syscall_draw_batch(uint64_t user_commands, uint64_t count)
     return result;
 }
 
-static int64_t syscall_screen_region(uint64_t user_region, bool read_screen)
+static int64_t syscall_screen_region_data(
+    const os_screen_region_t *region,
+    bool read_screen
+)
 {
-    os_screen_region_t region;
-    if (!task_copy_from_user(&region, user_region, sizeof(region)))
-        return -SYSCALL_EFAULT;
-    if (region.width == 0 || region.height == 0 ||
-        region.stride < region.width ||
-        region.width > UINT64_MAX / sizeof(uint32_t) ||
-        region.y > UINT64_MAX - (region.height - 1) ||
-        (region.height - 1) >
-            (UINT64_MAX / sizeof(uint32_t) - region.width) /
-                region.stride)
+    if (!region || region->width == 0 || region->height == 0 ||
+        region->stride < region->width ||
+        region->width > UINT64_MAX / sizeof(uint32_t) ||
+        region->y > UINT64_MAX - (region->height - 1) ||
+        (region->height - 1) >
+            (UINT64_MAX / sizeof(uint32_t) - region->width) /
+                region->stride)
         return -SYSCALL_EINVAL;
 
     uint64_t bytes = (
-        (region.height - 1) * region.stride + region.width
+        (region->height - 1) * region->stride + region->width
     ) * sizeof(uint32_t);
     if (bytes > SYSCALL_SCREEN_MAX_BYTES)
         return -SYSCALL_EINVAL;
 
     if (!task_user_range_valid(
-            (uint64_t)(uintptr_t)region.pixels,
+            (uint64_t)(uintptr_t)region->pixels,
             bytes,
             read_screen))
         return -SYSCALL_EFAULT;
+    if (!read_screen && !serial_console_is_graphical())
+        return 0;
 
-    if (region.width > UINT64_MAX / sizeof(uint32_t))
-        return -SYSCALL_EINVAL;
-
-    uint64_t row_size = region.width * sizeof(uint32_t);
+    uint64_t row_size = region->width * sizeof(uint32_t);
     uint32_t *row = kmalloc(row_size);
     if (!row)
         return -SYSCALL_ENOMEM;
 
+    int64_t result = 0;
     for (uint64_t current_row = 0;
-         current_row < region.height;
+         current_row < region->height;
          current_row++)
     {
         uint64_t user_row =
-            (uint64_t)(uintptr_t)region.pixels +
-            current_row * region.stride * sizeof(uint32_t);
+            (uint64_t)(uintptr_t)region->pixels +
+            current_row * region->stride * sizeof(uint32_t);
         if (read_screen)
         {
             if (!drm_read_pixels(
-                region.x,
-                region.y + current_row,
-                region.width,
+                region->x,
+                region->y + current_row,
+                region->width,
                 1,
                 row,
-                region.width))
+                region->width))
             {
-                kfree(row);
-                return -SYSCALL_EINVAL;
+                result = -SYSCALL_EINVAL;
+                break;
             }
             if (!task_copy_to_user(user_row, row, row_size))
             {
-                kfree(row);
-                return -SYSCALL_EFAULT;
+                result = -SYSCALL_EFAULT;
+                break;
             }
         }
         else
         {
             if (!task_copy_from_user(row, user_row, row_size))
             {
-                kfree(row);
-                return -SYSCALL_EFAULT;
+                result = -SYSCALL_EFAULT;
+                break;
             }
             if (!drm_blit(
-                    region.x,
-                    region.y + current_row,
-                    region.width,
+                    region->x,
+                    region->y + current_row,
+                    region->width,
                     1,
                     row,
-                    region.width))
+                    region->width))
             {
-                kfree(row);
-                return -SYSCALL_EINVAL;
+                result = -SYSCALL_EINVAL;
+                break;
             }
         }
     }
 
     kfree(row);
-    return 0;
+    return result;
+}
+
+static int64_t syscall_screen_region(uint64_t user_region, bool read_screen)
+{
+    os_screen_region_t region;
+    if (!task_copy_from_user(&region, user_region, sizeof(region)))
+        return -SYSCALL_EFAULT;
+    if (!read_screen)
+        vesa_draw_batch_begin();
+    int64_t result = syscall_screen_region_data(&region, read_screen);
+    if (!read_screen)
+        vesa_draw_batch_end();
+    return result;
+}
+
+static int64_t syscall_screen_blit_batch(
+    uint64_t user_regions,
+    uint64_t count
+)
+{
+    if (!count || count > SYSCALL_SCREEN_BLIT_BATCH_MAX)
+        return -SYSCALL_EINVAL;
+    os_screen_region_t regions[SYSCALL_SCREEN_BLIT_BATCH_MAX];
+    uint64_t bytes = count * sizeof(regions[0]);
+    if (!task_user_range_valid(user_regions, bytes, false) ||
+        !task_copy_from_user(
+            regions,
+            user_regions,
+            bytes))
+        return -SYSCALL_EFAULT;
+
+    vesa_draw_batch_begin();
+    int64_t result = 0;
+    for (uint64_t i = 0; i < count; i++)
+    {
+        result = syscall_screen_region_data(
+            &regions[i],
+            false);
+        if (result < 0)
+            break;
+    }
+    vesa_draw_batch_end();
+    return result;
 }
 
 static int64_t syscall_mouse_read(uint64_t user_buffer, uint64_t size)
@@ -841,6 +870,29 @@ irq_frame_t *syscall_dispatch(irq_frame_t *frame)
             break;
         }
 
+        case SYS_DISPLAY_MODE:
+            serial_console_sync_display();
+            result = serial_console_is_graphical() ? 1 : 0;
+            break;
+
+        case SYS_POWER_CONTROL:
+            if (task_current_euid() != 0)
+                result = -SYSCALL_EPERM;
+            else if (frame->rdi == OS_POWER_ACTION_REBOOT)
+                acpi_reboot();
+            else if (frame->rdi != OS_POWER_ACTION_SHUTDOWN)
+                result = -SYSCALL_EINVAL;
+            else if (!acpi_power_off())
+                result = -SYSCALL_ENOTSUP;
+            else
+            {
+                uint64_t deadline = timer_get_milliseconds() + 3000;
+                while (timer_get_milliseconds() < deadline)
+                    __asm__ volatile ("sti; hlt; cli" ::: "memory");
+                result = -SYSCALL_EIO;
+            }
+            break;
+
         case SYS_DRAW:
             result = syscall_draw(frame->rdi);
             break;
@@ -853,12 +905,17 @@ irq_frame_t *syscall_dispatch(irq_frame_t *frame)
             result = syscall_screen_region(frame->rdi, false);
             break;
 
+        case SYS_SCREEN_BLIT_BATCH:
+            result = syscall_screen_blit_batch(frame->rdi, frame->rsi);
+            break;
+
         case SYS_SCREEN_READ:
             result = syscall_screen_region(frame->rdi, true);
             break;
 
         case SYS_CONSOLE_CLEAR:
-            vesa_clear(0x000000);
+            if (!serial_console_is_graphical())
+                vesa_clear(0x000000);
             serial_console_reset_cursor();
             result = 0;
             break;
@@ -1020,8 +1077,62 @@ irq_frame_t *syscall_dispatch(irq_frame_t *frame)
             break;
         }
 
+        case SYS_SPAWN_TERMINAL:
+        {
+            char path[SYSCALL_PATH_MAX];
+            result = syscall_copy_scoped_path(frame->rdi, path);
+            if (result == 0)
+                result = task_spawn_terminal(path);
+            break;
+        }
+
+        case SYS_SPAWN_TTY_COMMAND:
+        {
+            os_spawn_command_t request;
+            if (!task_copy_from_user(
+                    &request,
+                    frame->rdi,
+                    sizeof(request)))
+            {
+                result = -SYSCALL_EFAULT;
+                break;
+            }
+            if (!request.path[0] ||
+                request.path[sizeof(request.path) - 1] != '\0' ||
+                request.argument[sizeof(request.argument) - 1] != '\0')
+            {
+                result = -SYSCALL_EINVAL;
+                break;
+            }
+            char resolved_path[SYSCALL_PATH_MAX];
+            result = task_resolve_path(request.path, resolved_path);
+            if (result == 0)
+                result = task_spawn_tty_command(
+                    resolved_path,
+                    request.argument[0] ? request.argument : NULL);
+            break;
+        }
+
         case SYS_READ_CHILD_OUTPUT:
             result = task_read_child_output(frame->rdi, frame->rsi);
+            break;
+
+        case SYS_READ_TASK_OUTPUT:
+            result = task_read_task_output(
+                frame->rdi,
+                frame->rsi,
+                frame->rdx);
+            break;
+
+        case SYS_WRITE_TERMINAL_INPUT:
+            result = task_write_terminal_input(
+                frame->rdi,
+                frame->rsi,
+                frame->rdx);
+            break;
+
+        case SYS_TERMINATE_CHILD:
+            result = task_terminate_child(frame->rdi);
             break;
 
         case SYS_MOUSE_READ:

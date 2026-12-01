@@ -5,12 +5,15 @@
 
 #include "serial.h"
 #include "timer.h"
+#include "task.h"
 #include "vesa.h"
 
 #define COM1 0x3F8
 #define CONSOLE_HISTORY_SIZE (64 * 1024)
 #define SYSTEMD_LOG_SIZE (32 * 1024)
 #define INSTALL_PROGRESS_STATUS_SIZE 80
+#define INSTALL_PROGRESS_PANEL_WIDTH 560
+#define INSTALL_PROGRESS_PANEL_HEIGHT 160
 #define CONSOLE_COLOR_DEFAULT 0x00E6EDF3
 #define CONSOLE_COLOR_DEBUG 0x0066D9EF
 #define CONSOLE_COLOR_INFO 0x00FFFF00
@@ -30,15 +33,31 @@ static uint32_t console_history_colors[CONSOLE_HISTORY_SIZE];
 static uint32_t console_history_next;
 static uint32_t console_history_count;
 static uint32_t current_console_color = CONSOLE_COLOR_DEFAULT;
+static volatile bool graphical_console = true;
+static volatile bool console_redraw_pending;
 static char systemd_log[SYSTEMD_LOG_SIZE];
 static uint32_t systemd_log_next;
 static uint32_t systemd_log_count;
 static bool systemd_log_enabled;
 static bool install_progress_active;
 static uint32_t install_progress_percent;
+static uint32_t install_progress_last_draw_percent;
 static uint64_t install_progress_eta = SERIAL_INSTALL_ETA_UNKNOWN;
 static uint64_t install_progress_last_draw_ms;
+static uint64_t install_progress_last_overlay_draw_ms;
 static char install_progress_status[INSTALL_PROGRESS_STATUS_SIZE];
+static char install_progress_buffer[512];
+static size_t install_progress_buffer_length;
+static bool install_progress_buffering;
+static bool install_progress_buffer_overflow;
+static uint32_t install_progress_background[
+    INSTALL_PROGRESS_PANEL_WIDTH * INSTALL_PROGRESS_PANEL_HEIGHT
+];
+static uint64_t install_progress_panel_x;
+static uint64_t install_progress_panel_y;
+static uint64_t install_progress_panel_width;
+static uint64_t install_progress_panel_height;
+static bool install_progress_background_saved;
 static bool serial_initialized;
 
 static inline void outb(uint16_t port, uint8_t value)
@@ -125,13 +144,16 @@ void serial_putc(char c)
 
     if (install_progress_active)
         return;
-    vesa_console_set_color(current_console_color);
-    vesa_console_putc(c);
+    if (!graphical_console && !console_redraw_pending)
+    {
+        vesa_console_set_color(current_console_color);
+        vesa_console_putc(c);
+    }
 }
 
 void serial_console_replay(void)
 {
-    if (install_progress_active)
+    if (install_progress_active || graphical_console)
         return;
     vesa_console_batch_begin();
     uint32_t first =
@@ -182,6 +204,28 @@ void serial_console_replay(void)
     vesa_console_set_color(CONSOLE_COLOR_DEFAULT);
     current_console_color = CONSOLE_COLOR_DEFAULT;
     vesa_console_batch_end();
+}
+
+bool serial_console_is_graphical(void)
+{
+    return graphical_console;
+}
+
+void serial_console_set_graphical(bool enabled)
+{
+    if (graphical_console == enabled)
+        return;
+    graphical_console = enabled;
+    console_redraw_pending = !enabled;
+}
+
+void serial_console_sync_display(void)
+{
+    if (console_redraw_pending && !graphical_console)
+    {
+        console_redraw_pending = false;
+        serial_console_replay();
+    }
 }
 
 void serial_console_reset_cursor(void)
@@ -258,20 +302,54 @@ void serial_console_write(const char *buffer, uint64_t size)
             console_history_append(buffer[i]);
         return;
     }
-    vesa_console_batch_begin();
-    vesa_console_set_color(current_console_color);
+    bool visible = !graphical_console && !console_redraw_pending;
+    if (visible)
+    {
+        vesa_console_batch_begin();
+        vesa_console_set_color(current_console_color);
+    }
     for (uint64_t i = 0; i < size; i++)
     {
         console_history_append(buffer[i]);
-        vesa_console_putc(buffer[i]);
+        if (visible)
+            vesa_console_putc(buffer[i]);
     }
-    vesa_console_batch_end();
+    if (visible)
+        vesa_console_batch_end();
 }
 
 static void install_progress_write(const char *text)
 {
     while (*text)
-        vesa_console_putc(*text++);
+    {
+        if (install_progress_buffering)
+        {
+            if (install_progress_buffer_length <
+                sizeof(install_progress_buffer))
+                install_progress_buffer[install_progress_buffer_length++] =
+                    *text;
+            else
+                install_progress_buffer_overflow = true;
+        }
+        else
+            vesa_console_putc(*text);
+        text++;
+    }
+}
+
+static void install_progress_putc(char character)
+{
+    if (install_progress_buffering)
+    {
+        if (install_progress_buffer_length <
+            sizeof(install_progress_buffer))
+            install_progress_buffer[install_progress_buffer_length++] =
+                character;
+        else
+            install_progress_buffer_overflow = true;
+    }
+    else
+        vesa_console_putc(character);
 }
 
 static void install_progress_write_percent(uint32_t percent)
@@ -285,7 +363,7 @@ static void install_progress_write_percent(uint32_t percent)
     } while (percent && count < sizeof(digits));
 
     while (count)
-        vesa_console_putc(digits[--count]);
+        install_progress_putc(digits[--count]);
 }
 
 static void install_progress_write_uint64(uint64_t value)
@@ -299,7 +377,180 @@ static void install_progress_write_uint64(uint64_t value)
     } while (value && count < sizeof(digits));
 
     while (count)
-        vesa_console_putc(digits[--count]);
+        install_progress_putc(digits[--count]);
+}
+
+static size_t install_progress_format_uint64(
+    char *buffer,
+    size_t capacity,
+    uint64_t value
+)
+{
+    char digits[20];
+    size_t count = 0;
+    do
+    {
+        digits[count++] = (char)('0' + value % 10);
+        value /= 10;
+    } while (value && count < sizeof(digits));
+
+    size_t length = 0;
+    while (count && length + 1 < capacity)
+        buffer[length++] = digits[--count];
+    if (capacity)
+        buffer[length] = '\0';
+    return length;
+}
+
+static void install_progress_overlay_draw(void)
+{
+    uint64_t screen_width = vesa_get_width();
+    uint64_t screen_height = vesa_get_height();
+    uint64_t panel_width = screen_width < INSTALL_PROGRESS_PANEL_WIDTH
+        ? screen_width : INSTALL_PROGRESS_PANEL_WIDTH;
+    uint64_t panel_height = screen_height < INSTALL_PROGRESS_PANEL_HEIGHT
+        ? screen_height : INSTALL_PROGRESS_PANEL_HEIGHT;
+    if (panel_width < 320 || panel_height < 112)
+        return;
+
+    if (!install_progress_background_saved)
+    {
+        install_progress_panel_width = panel_width;
+        install_progress_panel_height = panel_height;
+        install_progress_panel_x = (screen_width - panel_width) / 2;
+        install_progress_panel_y = (screen_height - panel_height) / 2;
+        if (!vesa_read_rgb(
+                install_progress_panel_x,
+                install_progress_panel_y,
+                panel_width,
+                panel_height,
+                install_progress_background,
+                INSTALL_PROGRESS_PANEL_WIDTH))
+            return;
+        install_progress_background_saved = true;
+    }
+
+    char percent[24] = "Progress: ";
+    size_t percent_length = sizeof("Progress: ") - 1;
+    percent_length += install_progress_format_uint64(
+        percent + percent_length,
+        sizeof(percent) - percent_length,
+        install_progress_percent);
+    if (percent_length + 1 < sizeof(percent))
+    {
+        percent[percent_length++] = '%';
+        percent[percent_length] = '\0';
+    }
+
+    char eta[80] = "Estimated time remaining: ";
+    size_t eta_length = sizeof("Estimated time remaining: ") - 1;
+    if (install_progress_eta == SERIAL_INSTALL_ETA_UNKNOWN)
+    {
+        static const char calculating[] = "calculating...";
+        size_t length = sizeof(calculating) - 1;
+        for (size_t i = 0; i < length && eta_length + 1 < sizeof(eta); i++)
+            eta[eta_length++] = calculating[i];
+    }
+    else if (!install_progress_eta)
+    {
+        static const char soon[] = "less than 1 second";
+        size_t length = sizeof(soon) - 1;
+        for (size_t i = 0; i < length && eta_length + 1 < sizeof(eta); i++)
+            eta[eta_length++] = soon[i];
+    }
+    else
+    {
+        static const char about[] = "about ";
+        for (size_t i = 0; i < sizeof(about) - 1 &&
+             eta_length + 1 < sizeof(eta); i++)
+            eta[eta_length++] = about[i];
+        eta_length += install_progress_format_uint64(
+            eta + eta_length,
+            sizeof(eta) - eta_length,
+            install_progress_eta);
+        static const char seconds[] = " seconds";
+        for (size_t i = 0; i < sizeof(seconds) - 1 &&
+             eta_length + 1 < sizeof(eta); i++)
+            eta[eta_length++] = seconds[i];
+    }
+    eta[eta_length] = '\0';
+
+    uint64_t x = install_progress_panel_x;
+    uint64_t y = install_progress_panel_y;
+    uint64_t width = install_progress_panel_width;
+    uint64_t height = install_progress_panel_height;
+    uint64_t content_width = width - 32;
+    uint64_t maximum_status_length = content_width / 8;
+    size_t status_length = 0;
+    while (status_length < maximum_status_length &&
+           install_progress_status[status_length])
+        status_length++;
+
+    vesa_draw_batch_begin();
+    if (!vesa_blit_rgb(
+            x,
+            y,
+            width,
+            height,
+            install_progress_background,
+            INSTALL_PROGRESS_PANEL_WIDTH))
+    {
+        vesa_draw_batch_end();
+        return;
+    }
+    vesa_fill_rect(x, y, width, height, 0x00000000);
+    vesa_fill_rect(x, y, width, 2, 0x00D0D7DE);
+    vesa_fill_rect(x, y + height - 2, width, 2, 0x00D0D7DE);
+    vesa_fill_rect(x, y, 2, height, 0x00D0D7DE);
+    vesa_fill_rect(x + width - 2, y, 2, height, 0x00D0D7DE);
+    vesa_draw_text(x + 16, y + 16, 0x00FFFFFF,
+                   "Installing VeRsitileOS",
+                   sizeof("Installing VeRsitileOS") - 1);
+    vesa_draw_text(x + 16, y + 40, 0x00D0D7DE, eta, eta_length);
+    vesa_draw_text(
+        x + 16,
+        y + 64,
+        0x00FFFFFF,
+        install_progress_status,
+        status_length);
+
+    uint64_t bar_x = x + 16;
+    uint64_t bar_y = y + 92;
+    uint64_t bar_width = width - 32;
+    uint64_t bar_height = 12;
+    vesa_fill_rect(bar_x, bar_y, bar_width, bar_height, 0x00424B57);
+    uint64_t filled_width = bar_width * install_progress_percent / 100;
+    if (filled_width)
+        vesa_fill_rect(
+            bar_x, bar_y, filled_width, bar_height, 0x00F2F2F7);
+    vesa_draw_text(
+        x + 16,
+        y + 116,
+        0x00FFFFFF,
+        percent,
+        percent_length);
+    vesa_draw_batch_end();
+    install_progress_last_overlay_draw_ms = timer_get_milliseconds();
+}
+
+static void install_progress_overlay_restore(void)
+{
+    if (!install_progress_background_saved)
+        return;
+
+    vesa_draw_batch_begin();
+    if (!vesa_blit_rgb(
+            install_progress_panel_x,
+            install_progress_panel_y,
+            install_progress_panel_width,
+            install_progress_panel_height,
+            install_progress_background,
+            INSTALL_PROGRESS_PANEL_WIDTH))
+        serial_log(
+            SERIAL_LOG_ERROR,
+            "Installer progress overlay could not restore the display");
+    vesa_draw_batch_end();
+    install_progress_background_saved = false;
 }
 
 static void install_progress_draw(const char *error)
@@ -311,16 +562,24 @@ static void install_progress_draw(const char *error)
     if (right_filled > half_width)
         right_filled = half_width;
 
-    vesa_console_batch_begin();
-    vesa_console_clear();
-    vesa_console_set_color(CONSOLE_COLOR_DEFAULT);
+    install_progress_buffering = serial_console_is_graphical();
+    install_progress_buffer_length = 0;
+    install_progress_buffer_overflow = false;
+    if (install_progress_buffering)
+        install_progress_write("\f");
+    else
+    {
+        vesa_console_batch_begin();
+        vesa_console_clear();
+        vesa_console_set_color(CONSOLE_COLOR_DEFAULT);
+    }
     install_progress_write("Installing please wait\n[");
     for (uint32_t i = 0; i < half_width; i++)
-        vesa_console_putc(i < left_filled ? '#' : '_');
+        install_progress_putc(i < left_filled ? '#' : '_');
     install_progress_write_percent(install_progress_percent);
     install_progress_write("%");
     for (uint32_t i = 0; i < half_width; i++)
-        vesa_console_putc(i < right_filled ? '#' : '_');
+        install_progress_putc(i < right_filled ? '#' : '_');
     install_progress_write("]\n");
     install_progress_write("Estimated time remaining: ");
     if (install_progress_eta == SERIAL_INSTALL_ETA_UNKNOWN)
@@ -346,22 +605,40 @@ static void install_progress_draw(const char *error)
         install_progress_write(" sec\n");
     }
     install_progress_write(install_progress_status);
-    vesa_console_putc('\n');
+    install_progress_putc('\n');
     if (error)
     {
         install_progress_write("Error: ");
         install_progress_write(error);
-        vesa_console_putc('\n');
+        install_progress_putc('\n');
     }
-    vesa_console_batch_end();
+    if (install_progress_buffering)
+    {
+        int64_t written = task_write_parent_output(
+            install_progress_buffer,
+            install_progress_buffer_length);
+        if (written != (int64_t)install_progress_buffer_length ||
+            install_progress_buffer_overflow)
+            serial_log(
+                SERIAL_LOG_ERROR,
+                "Installer progress could not be relayed to the graphical terminal");
+        install_progress_overlay_draw();
+        install_progress_buffering = false;
+    }
+    else
+        vesa_console_batch_end();
     install_progress_last_draw_ms = timer_get_milliseconds();
+    install_progress_last_draw_percent = install_progress_percent;
 }
 
 void serial_install_progress_begin(void)
 {
     install_progress_active = true;
     install_progress_percent = 0;
+    install_progress_last_draw_percent = 0;
     install_progress_eta = SERIAL_INSTALL_ETA_UNKNOWN;
+    install_progress_background_saved = false;
+    install_progress_last_overlay_draw_ms = 0;
     const char initial_status[] = "Preparing installation...";
     for (size_t i = 0; i < sizeof(initial_status); i++)
         install_progress_status[i] = initial_status[i];
@@ -386,6 +663,11 @@ void serial_install_progress_update(
     if (install_progress_percent == previous_percent &&
         now - install_progress_last_draw_ms < 1000)
         return;
+    if (serial_console_is_graphical() &&
+        install_progress_percent < 100 &&
+        install_progress_percent - install_progress_last_draw_percent < 5 &&
+        now - install_progress_last_draw_ms < 5000)
+        return;
     install_progress_draw(NULL);
 }
 
@@ -400,7 +682,17 @@ void serial_install_progress_status(const char *status)
         i++;
     }
     install_progress_status[i] = '\0';
-    install_progress_draw(NULL);
+    if (serial_console_is_graphical())
+    {
+        uint64_t now = timer_get_milliseconds();
+        if (!install_progress_background_saved ||
+            now - install_progress_last_overlay_draw_ms >= 250)
+            install_progress_overlay_draw();
+    }
+    else
+    {
+        install_progress_draw(NULL);
+    }
 }
 
 void serial_install_progress_error(const char *message)
@@ -408,6 +700,7 @@ void serial_install_progress_error(const char *message)
     if (!install_progress_active)
         return;
     install_progress_draw(message);
+    install_progress_overlay_restore();
     install_progress_active = false;
 }
 
@@ -417,6 +710,7 @@ void serial_install_progress_complete(void)
         return;
     serial_install_progress_status("Installation complete.");
     serial_install_progress_update(100, 0);
+    install_progress_overlay_restore();
     install_progress_active = false;
 }
 

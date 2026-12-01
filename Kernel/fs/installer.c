@@ -25,6 +25,7 @@
 #define INSTALL_SOURCE_BIOS "/system/install/limine-bios.sys"
 #define INSTALL_SOURCE_EFI "/system/install/BOOTX64.EFI"
 #define INSTALL_SOURCE_CONFIG "/system/install/limine.conf"
+#define INSTALL_SOURCE_SPLASH "/usr/local/boot/bootsplash.png"
 
 static uint8_t install_copy_buffer[INSTALL_COPY_BUFFER_SIZE];
 static const char *installer_failure_message;
@@ -886,6 +887,7 @@ static bool install_boot_files(
     static const char source_bios_file[] = INSTALL_SOURCE_BIOS;
     static const char source_efi_file[] = INSTALL_SOURCE_EFI;
     static const char source_config[] = INSTALL_SOURCE_CONFIG;
+    static const char source_splash[] = INSTALL_SOURCE_SPLASH;
     char boot_directory[256];
     char limine_directory[256];
     char efi_directory[256];
@@ -894,6 +896,7 @@ static bool install_boot_files(
     char bios_destination[256];
     char efi_destination[256];
     char config_destination[256];
+    char splash_destination[256];
 
     if (!path_join(
             boot_directory,
@@ -915,6 +918,11 @@ static bool install_boot_files(
             sizeof(bios_destination),
             limine_directory,
             "limine-bios.sys") ||
+        !path_join(
+            splash_destination,
+            sizeof(splash_destination),
+            limine_directory,
+            "bootsplash.png") ||
         !path_join(
             config_destination,
             sizeof(config_destination),
@@ -987,6 +995,14 @@ static bool install_boot_files(
                  "Copying Limine BIOS support to FAT32 boot partition...",
                  94,
                  95))
+        return false;
+    if (!copy_file(
+            source_splash,
+            splash_destination,
+            "Could not copy boot splash to boot partition",
+            "Copying boot splash...",
+            95,
+            95))
         return false;
     return copy_file(
         source_config,

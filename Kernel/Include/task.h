@@ -234,6 +234,8 @@ int64_t task_shm_stat(int32_t id, task_shm_info_t *info);
 int64_t task_spawn_user(uint64_t entry);
 int64_t task_spawn_elf(const char *path);
 int64_t task_spawn_elf_command(const char *path, const char *argument);
+int64_t task_spawn_terminal(const char *path);
+int64_t task_spawn_tty_command(const char *path, const char *argument);
 int64_t task_linux_clone(
     irq_frame_t *frame,
     uint64_t child_stack,
@@ -286,6 +288,13 @@ int64_t task_pwrite_file(
 );
 int64_t task_write_parent_output(const void *buffer, uint64_t size);
 int64_t task_read_child_output(uint64_t buffer, uint64_t size);
+int64_t task_read_task_output(uint64_t pid, uint64_t buffer, uint64_t size);
+int64_t task_write_terminal_input(
+    uint64_t pid,
+    uint64_t buffer,
+    uint64_t size
+);
+int64_t task_terminate_child(uint64_t pid);
 bool task_pid_is_active(uint64_t pid);
 
 #endif

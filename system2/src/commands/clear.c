@@ -11,6 +11,21 @@
 
 int main(void)
 {
+    int64_t graphical = os_display_is_graphical();
+    if (graphical < 0)
+    {
+        put_text("clear: could not read the active display mode\n");
+        return 1;
+    }
+    if (graphical)
+    {
+        if (write(STDOUT_FILENO, "\f", 1) != 1)
+        {
+            put_text("clear: could not clear the terminal window\n");
+            return 1;
+        }
+        return 0;
+    }
     if (os_console_clear() < 0)
     {
         put_text("clear: could not clear the console\n");

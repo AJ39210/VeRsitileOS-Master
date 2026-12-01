@@ -4,6 +4,7 @@
 #include "irq.h"
 #include "keyboard.h"
 #include "mouse.h"
+#include "spinlock.h"
 #include "syscall.h"
 #include "xhci.h"
 #include "virtio_input.h"
@@ -31,8 +32,8 @@
 static mouse_event_t event_buffer[MOUSE_EVENT_BUFFER_SIZE];
 static volatile uint32_t event_head;
 static volatile uint32_t event_tail;
-static uint8_t packet[3];
-static uint8_t packet_index;
+static spinlock_t event_lock;
+static mouse_ps2_parser_t packet_parser;
 static bool initialized;
 
 static inline void outb(uint16_t port, uint8_t value)
@@ -119,13 +120,18 @@ static bool send_mouse_command(uint8_t command)
 
 static void push_event(mouse_event_t event)
 {
+    uint64_t flags = spinlock_lock_irqsave(&event_lock);
     uint32_t head = event_head;
     uint32_t next = (head + 1) % MOUSE_EVENT_BUFFER_SIZE;
     if (next == event_tail)
+    {
+        spinlock_unlock_irqrestore(&event_lock, flags);
         return;
+    }
 
     event_buffer[head] = event;
-    __atomic_store_n(&event_head, next, __ATOMIC_RELEASE);
+    event_head = next;
+    spinlock_unlock_irqrestore(&event_lock, flags);
 }
 
 void mouse_handle_usb_report(int16_t dx, int16_t dy, uint8_t buttons)
@@ -152,29 +158,95 @@ static void mouse_irq_handler(void)
         return;
     }
 
-    if (packet_index == 0 && !(value & 0x08))
-        return;
+    mouse_event_t events[2];
+    uint32_t count = mouse_ps2_parser_feed(
+        &packet_parser, value, events);
+    for (uint32_t i = 0; i < count; i++)
+        push_event(events[i]);
+}
 
-    packet[packet_index++] = value;
-    if (packet_index != sizeof(packet))
-        return;
-    packet_index = 0;
+bool mouse_decode_ps2_packet(
+    const uint8_t packet_data[3],
+    mouse_event_t *event
+)
+{
+    if (!packet_data || !event || !(packet_data[0] & 0x08))
+        return false;
 
-    int16_t dx = (int8_t)packet[1];
-    int16_t dy = -(int16_t)(int8_t)packet[2];
-    if (packet[0] & 0xC0)
+    bool overflow = (packet_data[0] & 0xC0) != 0;
+    if (!overflow &&
+        (((packet_data[0] & 0x10) != 0) !=
+             ((packet_data[1] & 0x80) != 0) ||
+         ((packet_data[0] & 0x20) != 0) !=
+             ((packet_data[2] & 0x80) != 0)))
+        return false;
+
+    event->dx = overflow ? 0 : (int8_t)packet_data[1];
+    event->dy = overflow ? 0 : -(int16_t)(int8_t)packet_data[2];
+    event->buttons = packet_data[0] & 0x07;
+    event->reserved[0] = 0;
+    event->reserved[1] = 0;
+    event->reserved[2] = 0;
+    return true;
+}
+
+void mouse_ps2_parser_reset(mouse_ps2_parser_t *parser)
+{
+    if (!parser)
+        return;
+    parser->packet_index = 0;
+    parser->suppress_next_buttons = true;
+    parser->buttons_known = true;
+    parser->last_buttons = 0;
+}
+
+uint32_t mouse_ps2_parser_feed(
+    mouse_ps2_parser_t *parser,
+    uint8_t value,
+    mouse_event_t events[2]
+)
+{
+    if (!parser || !events)
+        return 0;
+
+    if (parser->packet_index == 0 && !(value & 0x08))
+        return 0;
+
+    parser->packet[parser->packet_index++] = value;
+    if (parser->packet_index < sizeof(parser->packet))
+        return 0;
+    parser->packet_index = 0;
+
+    mouse_event_t event;
+    if (!mouse_decode_ps2_packet(parser->packet, &event))
     {
-        dx = 0;
-        dy = 0;
+        if (parser->packet[1] & 0x08)
+        {
+            parser->packet[0] = parser->packet[1];
+            parser->packet[1] = parser->packet[2];
+            parser->packet_index = 2;
+        }
+        else if (parser->packet[2] & 0x08)
+        {
+            parser->packet[0] = parser->packet[2];
+            parser->packet_index = 1;
+        }
+        parser->suppress_next_buttons = true;
+        return 0;
     }
 
-    mouse_event_t event = {
-        .dx = dx,
-        .dy = dy,
-        .buttons = packet[0] & 0x07,
-        .reserved = {0, 0, 0}
-    };
-    push_event(event);
+    if (parser->suppress_next_buttons)
+    {
+        event.buttons = parser->buttons_known ? parser->last_buttons : 0;
+        parser->suppress_next_buttons = false;
+    }
+    else
+    {
+        parser->last_buttons = event.buttons;
+        parser->buttons_known = true;
+    }
+    events[0] = event;
+    return 1;
 }
 
 bool mouse_init(void)
@@ -182,7 +254,7 @@ bool mouse_init(void)
     initialized = false;
     event_head = 0;
     event_tail = 0;
-    packet_index = 0;
+    mouse_ps2_parser_reset(&packet_parser);
 
     if (!controller_command(PS2_CMD_DISABLE_AUX))
         return false;
@@ -226,33 +298,18 @@ int64_t mouse_read_events(void *buffer, uint64_t size)
 
     while (count < capacity)
     {
-        uint64_t flags;
-        __asm__ volatile (
-            "pushfq\n"
-            "popq %0\n"
-            "cli"
-            : "=r"(flags)
-            :
-            : "memory"
-        );
+        uint64_t flags = spinlock_lock_irqsave(&event_lock);
 
         uint32_t tail = event_tail;
         if (tail == event_head)
         {
-            if (flags & (1ULL << 9))
-                __asm__ volatile ("sti" ::: "memory");
+            spinlock_unlock_irqrestore(&event_lock, flags);
             break;
         }
 
         events[count++] = event_buffer[tail];
-        __atomic_store_n(
-            &event_tail,
-            (tail + 1) % MOUSE_EVENT_BUFFER_SIZE,
-            __ATOMIC_RELEASE
-        );
-
-        if (flags & (1ULL << 9))
-            __asm__ volatile ("sti" ::: "memory");
+        event_tail = (tail + 1) % MOUSE_EVENT_BUFFER_SIZE;
+        spinlock_unlock_irqrestore(&event_lock, flags);
     }
 
     return count ? (int64_t)(count * sizeof(mouse_event_t)) :

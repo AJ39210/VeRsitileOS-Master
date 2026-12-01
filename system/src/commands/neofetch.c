@@ -63,6 +63,54 @@ static void put_logo(const char *text)
     }
 }
 
+static char *neofetch_trim_value(char *value)
+{
+    while (*value == ' ' || *value == '\t')
+        value++;
+    size_t length = strlen(value);
+    while (length &&
+           (value[length - 1] == '\r' || value[length - 1] == '\n' ||
+            value[length - 1] == ' ' || value[length - 1] == '\t'))
+        value[--length] = '\0';
+    return value;
+}
+
+static bool neofetch_read_desktop_value(
+    const char *key,
+    char *value,
+    size_t capacity
+)
+{
+    FILE *file = fopen("/etc/system/desktop", "rb");
+    if (!file)
+        return false;
+
+    char line[256];
+    bool found = false;
+    while (fgets(line, sizeof(line), file))
+    {
+        char *separator = strchr(line, '=');
+        if (!separator)
+            continue;
+        *separator++ = '\0';
+        if (strcmp(neofetch_trim_value(line), key) != 0)
+            continue;
+
+        char *setting = neofetch_trim_value(separator);
+        size_t length = strlen(setting);
+        if (!length || length >= capacity)
+            break;
+        memcpy(value, setting, length + 1);
+        found = true;
+        break;
+    }
+
+    bool success = found && !ferror(file);
+    if (fclose(file) != 0)
+        success = false;
+    return success;
+}
+
 static int command_neofetch(void)
 {
     char buffer[2048];
@@ -98,6 +146,26 @@ static int command_neofetch(void)
     for (uint32_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++)
     {
         put_text(labels[i]);
+        if (i == 3)
+        {
+            char desktop_name[128];
+            char window_manager[128];
+            if (!neofetch_read_desktop_value(
+                    "Name", desktop_name, sizeof(desktop_name)) ||
+                !neofetch_read_desktop_value(
+                    "WM", window_manager, sizeof(window_manager)))
+            {
+                put_text("unknown\n");
+                put_text(
+                    "neofetch: desktop identity config is incomplete\n");
+                continue;
+            }
+            put_text(desktop_name);
+            put_text(" (WM: ");
+            put_text(window_manager);
+            put_text(")\n");
+            continue;
+        }
         file = fopen(paths[i], "rb");
         if (!file)
         {

@@ -38,6 +38,7 @@
 #define TASK_SHM_MAX_BYTES (16ULL * 1024 * 1024)
 #define TASK_SOCKET_BUFFER_SIZE 4096
 #define TASK_CHILD_OUTPUT_SIZE 16384
+#define TASK_TERMINAL_INPUT_SIZE 2048
 #define TASK_COMMAND_ARGUMENT_MAX 255
 #define TASK_O_APPEND 0x400
 #define TASK_O_NONBLOCK 0x800
@@ -255,12 +256,22 @@ typedef struct
     task_linux_rlimit_t resource_limits[16];
     task_file_t files[TASK_MAX_FILES];
     bool capture_output;
+    bool terminal_session;
+    uint64_t terminal_input_pid;
+    uint32_t terminal_input_read;
+    uint32_t terminal_input_write;
+    uint32_t terminal_input_used;
+    char terminal_input[TASK_TERMINAL_INPUT_SIZE];
     task_file_t standard_files[3];
     bool standard_closed[3];
     uint32_t child_output_read;
     uint32_t child_output_write;
     uint32_t child_output_used;
     char child_output[TASK_CHILD_OUTPUT_SIZE];
+    uint32_t own_output_read;
+    uint32_t own_output_write;
+    uint32_t own_output_used;
+    char own_output[TASK_CHILD_OUTPUT_SIZE];
 } task_t;
 
 static task_t tasks[TASK_LIMIT];
@@ -906,6 +917,8 @@ static void reap_zombie_tasks(void)
 
         if (task == current_task ||
             task->state != TASK_ZOMBIE ||
+            (task->terminal_session && task->own_output_used &&
+             task_has_live_parent(task)) ||
             (task->linux_waitable && !task->linux_waited &&
              task_has_live_parent(task)))
             continue;
@@ -2903,6 +2916,7 @@ int64_t task_spawn_user(uint64_t entry)
         task->root_directory,
         current_task->root_directory,
         sizeof(task->root_directory));
+    task->terminal_input_pid = current_task->terminal_input_pid;
     task->state = TASK_READY;
 
     if (!clone_task_shared_segments(current_task, task))
@@ -3051,6 +3065,7 @@ int64_t task_linux_clone(
         child->root_directory,
         current_task->root_directory,
         sizeof(child->root_directory));
+    child->terminal_input_pid = current_task->terminal_input_pid;
     child->linux_waitable = true;
     child->linux_exit_status = 0;
     child->linux_brk_initialized =
@@ -3199,23 +3214,35 @@ int64_t task_linux_sleep_until(uint64_t deadline, irq_frame_t *frame)
 static int64_t task_spawn_elf_internal(
     const char *path,
     const char *argument,
-    bool capture_output
+    bool capture_output,
+    bool terminal_session
 );
 
 int64_t task_spawn_elf(const char *path)
 {
-    return task_spawn_elf_internal(path, NULL, false);
+    return task_spawn_elf_internal(path, NULL, false, false);
 }
 
 int64_t task_spawn_elf_command(const char *path, const char *argument)
 {
-    return task_spawn_elf_internal(path, argument, true);
+    return task_spawn_elf_internal(path, argument, true, false);
+}
+
+int64_t task_spawn_terminal(const char *path)
+{
+    return task_spawn_elf_internal(path, NULL, true, true);
+}
+
+int64_t task_spawn_tty_command(const char *path, const char *argument)
+{
+    return task_spawn_elf_internal(path, argument, false, false);
 }
 
 static int64_t task_spawn_elf_internal(
     const char *path,
     const char *argument,
-    bool capture_output
+    bool capture_output,
+    bool terminal_session
 )
 {
     if (!current_task || current_task == idle_task || !path)
@@ -3285,6 +3312,10 @@ static int64_t task_spawn_elf_internal(
         task->root_directory,
         current_task->root_directory,
         sizeof(task->root_directory));
+    task->terminal_input_pid = terminal_session
+        ? task->pid
+        : current_task->terminal_input_pid;
+    task->terminal_session = terminal_session;
     ext2_stat_t executable_info;
     if (vfs_stat(path, &executable_info))
     {
@@ -3312,6 +3343,125 @@ fail:
         kfree(task->kernel_stack);
     bytes_zero(task, sizeof(*task));
     return -SYSCALL_ENOMEM;
+}
+
+static int64_t task_read_terminal_input(uint64_t buffer, uint64_t size)
+{
+    if (!current_task->terminal_input_pid)
+        return -SYSCALL_ENOTSUP;
+
+    task_t *terminal = task_by_pid(current_task->terminal_input_pid);
+    if (!terminal || terminal->state == TASK_ZOMBIE)
+        return 0;
+
+    uint64_t received = 0;
+    while (received < size && terminal->terminal_input_used)
+    {
+        char character =
+            terminal->terminal_input[terminal->terminal_input_read];
+        if (!task_copy_to_user(buffer + received, &character, 1))
+            return received ? (int64_t)received : -SYSCALL_EFAULT;
+        terminal->terminal_input_read =
+            (terminal->terminal_input_read + 1) %
+                TASK_TERMINAL_INPUT_SIZE;
+        terminal->terminal_input_used--;
+        received++;
+    }
+    return received ? (int64_t)received : -SYSCALL_EAGAIN;
+}
+
+int64_t task_write_terminal_input(
+    uint64_t pid,
+    uint64_t user_buffer,
+    uint64_t size
+)
+{
+    if (!current_task || current_task == idle_task || !pid)
+        return -SYSCALL_EINVAL;
+    if (!size)
+        return 0;
+    if (!task_user_range_valid(user_buffer, size, false))
+        return -SYSCALL_EFAULT;
+
+    task_t *terminal = task_by_pid(pid);
+    if (!terminal || terminal->parent_pid != current_task->pid ||
+        terminal->terminal_input_pid != terminal->pid ||
+        terminal->state == TASK_ZOMBIE)
+        return -SYSCALL_ECHILD;
+
+    uint64_t accepted = 0;
+    while (accepted < size &&
+           terminal->terminal_input_used < TASK_TERMINAL_INPUT_SIZE)
+    {
+        char character;
+        if (!task_copy_from_user(
+                &character,
+                user_buffer + accepted,
+                sizeof(character)))
+            return accepted ? (int64_t)accepted : -SYSCALL_EFAULT;
+        terminal->terminal_input[terminal->terminal_input_write] = character;
+        terminal->terminal_input_write =
+            (terminal->terminal_input_write + 1) %
+                TASK_TERMINAL_INPUT_SIZE;
+        terminal->terminal_input_used++;
+        accepted++;
+    }
+    return accepted ? (int64_t)accepted : -SYSCALL_EAGAIN;
+}
+
+int64_t task_read_task_output(uint64_t pid, uint64_t buffer, uint64_t size)
+{
+    if (!current_task || current_task == idle_task || !pid)
+        return -SYSCALL_EINVAL;
+    if (size > TASK_CHILD_OUTPUT_SIZE)
+        size = TASK_CHILD_OUTPUT_SIZE;
+    if (!task_user_range_valid(buffer, size, true))
+        return -SYSCALL_EFAULT;
+
+    task_t *child = task_by_pid(pid);
+    if (!child || child->parent_pid != current_task->pid ||
+        !child->terminal_session)
+        return -SYSCALL_ECHILD;
+
+    uint64_t received = 0;
+    while (received < size && child->own_output_used)
+    {
+        char character = child->own_output[child->own_output_read];
+        if (!task_copy_to_user(buffer + received, &character, 1))
+            return received ? (int64_t)received : -SYSCALL_EFAULT;
+        child->own_output_read =
+            (child->own_output_read + 1) % TASK_CHILD_OUTPUT_SIZE;
+        child->own_output_used--;
+        received++;
+    }
+    return (int64_t)received;
+}
+
+static void task_terminate_tree(task_t *task)
+{
+    if (!task || task->state == TASK_UNUSED || task->state == TASK_ZOMBIE)
+        return;
+    for (uint32_t i = 0; i < TASK_LIMIT; i++)
+    {
+        task_t *child = &tasks[i];
+        if (child->parent_pid == task->pid &&
+            child->state != TASK_UNUSED &&
+            child->state != TASK_ZOMBIE)
+            task_terminate_tree(child);
+    }
+    task->state = TASK_ZOMBIE;
+}
+
+int64_t task_terminate_child(uint64_t pid)
+{
+    if (!current_task || current_task == idle_task || !pid)
+        return -SYSCALL_EINVAL;
+    task_t *child = task_by_pid(pid);
+    if (!child || child->parent_pid != current_task->pid ||
+        child == current_task)
+        return -SYSCALL_ECHILD;
+    task_terminate_tree(child);
+    return 0;
 }
 
 int64_t task_linux_execve(
@@ -3427,6 +3577,24 @@ int64_t task_write_parent_output(const void *buffer, uint64_t size)
     if (!current_task || !current_task->capture_output ||
         !buffer || !size)
         return size ? -SYSCALL_EBADF : 0;
+
+    if (current_task->terminal_session)
+    {
+        uint64_t written = 0;
+        const char *source = buffer;
+        while (written < size &&
+               current_task->own_output_used < TASK_CHILD_OUTPUT_SIZE)
+        {
+            current_task->own_output[current_task->own_output_write] =
+                source[written++];
+            current_task->own_output_write =
+                (current_task->own_output_write + 1) %
+                    TASK_CHILD_OUTPUT_SIZE;
+            current_task->own_output_used++;
+        }
+        return written ? (int64_t)written : -SYSCALL_EAGAIN;
+    }
+
     task_t *parent = NULL;
     for (uint32_t i = 0; i < TASK_LIMIT; i++)
     {
@@ -3440,6 +3608,7 @@ int64_t task_write_parent_output(const void *buffer, uint64_t size)
     }
     if (!parent)
         return -SYSCALL_EBADF;
+
     uint64_t written = 0;
     const char *source = buffer;
     while (written < size &&
@@ -3604,6 +3773,8 @@ int64_t task_read_file(
     {
         if (descriptor != 0 || current_task->standard_closed[0])
             return -SYSCALL_EBADF;
+        if (current_task->terminal_input_pid)
+            return task_read_terminal_input(buffer, size);
         uint64_t received = 0;
         while (received < size && keyboard_has_input())
         {
@@ -3625,6 +3796,8 @@ int64_t task_read_file(
     {
         if (file->standard_descriptor != 0)
             return -SYSCALL_EBADF;
+        if (current_task->terminal_input_pid)
+            return task_read_terminal_input(buffer, size);
         uint64_t received = 0;
         while (received < size && keyboard_has_input())
         {

@@ -43,6 +43,27 @@
 
 const char kernel_version[] = KERNEL_VERSION "\n";
 
+extern const uint8_t boot_splash_rgb_start[];
+extern const uint8_t boot_splash_rgb_end[];
+
+#define BOOT_SPLASH_ICON_SIZE 160
+#define BOOT_SPLASH_ICON_X 160
+#define BOOT_SPLASH_ICON_Y 150
+#define BOOT_SPLASH_ICON_WIDTH 396
+#define BOOT_SPLASH_ICON_HEIGHT 285
+#define BOOT_SPLASH_PROGRESS_WIDTH 240
+#define BOOT_SPLASH_PROGRESS_HEIGHT 14
+#define BOOT_SPLASH_PROGRESS_GAP 8
+#define BOOT_SPLASH_PROGRESS_RADIUS 7
+#define BOOT_SPLASH_PROGRESS_TRACK_COLOR 0x00303030
+#define BOOT_SPLASH_PROGRESS_FILL_COLOR 0x00F2F2F7
+
+static uint32_t boot_splash_icon[
+    BOOT_SPLASH_ICON_SIZE * BOOT_SPLASH_ICON_SIZE
+];
+static bool boot_splash_visible;
+static uint32_t boot_splash_progress;
+
 /* ---------------------------------------------------------
    LIMINE BASE REVISION
 --------------------------------------------------------- */
@@ -213,23 +234,28 @@ static bool load_system_font(void)
         vesa_load_psf2(font_data, font_file.size);
 }
 
-static bool cmdline_requests_installed_root(void)
+static bool cmdline_has_token(const char *token)
 {
-    if (!executable_cmdline_request.response ||
+    if (!token || !token[0] ||
+        !executable_cmdline_request.response ||
         !executable_cmdline_request.response->cmdline)
         return false;
+
     const char *line = executable_cmdline_request.response->cmdline;
-    const char token[] = "root=VeRsitileOS";
+    uint64_t token_length = 0;
+    while (token[token_length])
+        token_length++;
+
     for (uint64_t position = 0; position < 1024 && line[position];)
     {
-        while (line[position] == ' ')
+        while (line[position] == ' ' || line[position] == '\t')
             position++;
         uint64_t start = position;
         while (position < 1024 && line[position] &&
-               line[position] != ' ')
+               line[position] != ' ' && line[position] != '\t')
             position++;
         uint64_t length = position - start;
-        if (length == sizeof(token) - 1)
+        if (length == token_length)
         {
             uint64_t i = 0;
             while (i < length && line[start + i] == token[i])
@@ -237,8 +263,197 @@ static bool cmdline_requests_installed_root(void)
             if (i == length)
                 return true;
         }
+        if (position < 1024 && !line[position])
+            break;
     }
     return false;
+}
+
+static bool cmdline_requests_installed_root(void)
+{
+    return cmdline_has_token("root=VeRsitileOS");
+}
+
+static uint32_t read_little_endian_u32(const uint8_t *bytes)
+{
+    return (uint32_t)bytes[0] |
+        ((uint32_t)bytes[1] << 8) |
+        ((uint32_t)bytes[2] << 16) |
+        ((uint32_t)bytes[3] << 24);
+}
+
+static uint64_t boot_splash_corner_inset(
+    uint64_t row,
+    uint64_t height,
+    uint64_t radius
+)
+{
+    uint64_t edge_distance;
+    if (row < radius)
+        edge_distance = row;
+    else if (row >= height - radius)
+        edge_distance = height - row - 1;
+    else
+        return 0;
+
+    uint64_t dy = radius - edge_distance;
+    uint64_t radius_squared = radius * radius;
+    for (uint64_t inset = 0; inset <= radius; inset++)
+    {
+        uint64_t dx = radius - inset;
+        if (dx * dx + dy * dy <= radius_squared)
+            return inset;
+    }
+    return radius;
+}
+
+static void boot_splash_fill_rounded_rect(
+    uint64_t x,
+    uint64_t y,
+    uint64_t width,
+    uint64_t height,
+    uint64_t radius,
+    uint32_t color
+)
+{
+    if (!width || !height)
+        return;
+    if (radius > width / 2)
+        radius = width / 2;
+    if (radius > height / 2)
+        radius = height / 2;
+
+    for (uint64_t row = 0; row < height; row++)
+    {
+        uint64_t inset = radius
+            ? boot_splash_corner_inset(row, height, radius)
+            : 0;
+        if (width > inset * 2)
+            vesa_fill_rect(
+                x + inset, y + row, width - inset * 2, 1, color);
+    }
+}
+
+static void boot_splash_draw_progress(uint32_t progress)
+{
+    uint64_t screen_width = vesa_get_width();
+    uint64_t screen_height = vesa_get_height();
+    uint64_t bar_x = (screen_width - BOOT_SPLASH_PROGRESS_WIDTH) / 2;
+    uint64_t group_height = BOOT_SPLASH_ICON_SIZE +
+        BOOT_SPLASH_PROGRESS_GAP + BOOT_SPLASH_PROGRESS_HEIGHT;
+    uint64_t group_y = (screen_height - group_height) / 2;
+    uint64_t bar_y = group_y + BOOT_SPLASH_ICON_SIZE +
+        BOOT_SPLASH_PROGRESS_GAP;
+
+    vesa_draw_batch_begin();
+    boot_splash_fill_rounded_rect(
+        bar_x,
+        bar_y,
+        BOOT_SPLASH_PROGRESS_WIDTH,
+        BOOT_SPLASH_PROGRESS_HEIGHT,
+        BOOT_SPLASH_PROGRESS_RADIUS,
+        BOOT_SPLASH_PROGRESS_TRACK_COLOR);
+    uint64_t fill_width =
+        BOOT_SPLASH_PROGRESS_WIDTH * progress / 100;
+    if (fill_width)
+        boot_splash_fill_rounded_rect(
+            bar_x,
+            bar_y,
+            fill_width,
+            BOOT_SPLASH_PROGRESS_HEIGHT,
+            BOOT_SPLASH_PROGRESS_RADIUS,
+            BOOT_SPLASH_PROGRESS_FILL_COLOR);
+    vesa_draw_batch_end();
+}
+
+static void boot_splash_update_progress(uint32_t progress)
+{
+    if (!boot_splash_visible)
+        return;
+    if (progress > 100)
+        progress = 100;
+    if (progress <= boot_splash_progress)
+        return;
+
+    boot_splash_progress = progress;
+    boot_splash_draw_progress(progress);
+}
+
+static void boot_splash_test_progress(uint32_t completed, uint32_t total)
+{
+    if (!total)
+        return;
+    boot_splash_update_progress(5 + completed * 75 / total);
+}
+
+static bool display_boot_splash(void)
+{
+    uintptr_t start = (uintptr_t)boot_splash_rgb_start;
+    uintptr_t end = (uintptr_t)boot_splash_rgb_end;
+    if (end < start || end - start < 8)
+        return false;
+
+    const uint8_t *data = boot_splash_rgb_start;
+    uint64_t data_size = end - start;
+    uint32_t image_width = read_little_endian_u32(data);
+    uint32_t image_height = read_little_endian_u32(data + 4);
+    if (!image_width || !image_height ||
+        image_width > (data_size - 8) / 3 / image_height)
+        return false;
+
+    if (image_width < BOOT_SPLASH_ICON_X + BOOT_SPLASH_ICON_WIDTH ||
+        image_height < BOOT_SPLASH_ICON_Y + BOOT_SPLASH_ICON_HEIGHT)
+        return false;
+
+    uint32_t icon_height =
+        BOOT_SPLASH_ICON_HEIGHT * BOOT_SPLASH_ICON_SIZE /
+        BOOT_SPLASH_ICON_WIDTH;
+    uint32_t icon_y_offset =
+        (BOOT_SPLASH_ICON_SIZE - icon_height) / 2;
+    for (uint32_t y = 0; y < icon_height; y++)
+    {
+        uint32_t source_y = BOOT_SPLASH_ICON_Y +
+            y * BOOT_SPLASH_ICON_HEIGHT / icon_height;
+        for (uint32_t x = 0; x < BOOT_SPLASH_ICON_SIZE; x++)
+        {
+            uint32_t source_x = BOOT_SPLASH_ICON_X +
+                x * BOOT_SPLASH_ICON_WIDTH / BOOT_SPLASH_ICON_SIZE;
+            const uint8_t *source = data + 8 +
+                ((uint64_t)source_y * image_width + source_x) * 3;
+            boot_splash_icon[
+                (icon_y_offset + y) * BOOT_SPLASH_ICON_SIZE + x] =
+                ((uint32_t)source[0] << 16) |
+                ((uint32_t)source[1] << 8) |
+                source[2];
+        }
+    }
+
+    uint64_t screen_width = vesa_get_width();
+    uint64_t screen_height = vesa_get_height();
+    uint64_t group_height = BOOT_SPLASH_ICON_SIZE +
+        BOOT_SPLASH_PROGRESS_GAP + BOOT_SPLASH_PROGRESS_HEIGHT;
+    if (screen_width < BOOT_SPLASH_PROGRESS_WIDTH ||
+        screen_height < group_height)
+        return false;
+
+    uint64_t group_y = (screen_height - group_height) / 2;
+    vesa_draw_batch_begin();
+    vesa_fill_rect(0, 0, screen_width, screen_height, 0);
+    bool displayed = vesa_blit_rgb(
+        (screen_width - BOOT_SPLASH_ICON_SIZE) / 2,
+        group_y,
+        BOOT_SPLASH_ICON_SIZE,
+        BOOT_SPLASH_ICON_SIZE,
+        boot_splash_icon,
+        BOOT_SPLASH_ICON_SIZE);
+    vesa_draw_batch_end();
+    if (displayed)
+    {
+        boot_splash_visible = true;
+        boot_splash_progress = 0;
+        boot_splash_draw_progress(0);
+    }
+    return displayed;
 }
 
 /* ---------------------------------------------------------
@@ -253,6 +468,10 @@ void kmain(void)
 
     if (!serial_init())
         halt_forever();
+
+    bool quiet_splash_requested = cmdline_has_token("quiet-splash");
+    if (quiet_splash_requested)
+        serial_console_set_graphical(true);
 
     serial_log(SERIAL_LOG_INFO, "================================");
     serial_log(SERIAL_LOG_INFO, "VeRsitileOS " KERNEL_VERSION " BOOT");
@@ -589,6 +808,15 @@ void kmain(void)
             serial_log(SERIAL_LOG_WARN, "Using built-in fallback font");
         serial_console_reset_cursor();
         serial_console_replay();
+        if (quiet_splash_requested)
+        {
+            if (display_boot_splash())
+                serial_log(SERIAL_LOG_INFO, "Quiet boot splash displayed");
+            else
+                serial_log(
+                    SERIAL_LOG_WARN,
+                    "Could not display requested quiet boot splash");
+        }
     } else {
         serial_log(
             SERIAL_LOG_WARN,
@@ -602,7 +830,7 @@ void kmain(void)
 
     serial_log(SERIAL_LOG_INFO, "Starting system tests");
 
-    if (!tests_run()) {
+    if (!tests_run(boot_splash_test_progress)) {
         serial_log(
             SERIAL_LOG_ERROR,
             "VeRsitileOS system tests FAILED"
@@ -610,6 +838,7 @@ void kmain(void)
 
         halt_forever();
     }
+    boot_splash_update_progress(88);
 
     serial_log(SERIAL_LOG_INFO, "Initializing isolated task manager");
 
@@ -621,6 +850,7 @@ void kmain(void)
 
         halt_forever();
     }
+    boot_splash_update_progress(96);
 
     serial_log(
         SERIAL_LOG_INFO,
@@ -636,5 +866,6 @@ void kmain(void)
         "VeRsitileOS initialization complete"
     );
 
+    boot_splash_update_progress(100);
     tasking_start();
 }

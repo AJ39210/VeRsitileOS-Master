@@ -35,7 +35,10 @@ RUST_DEPENDENCIES = $(filter-out $(KERNEL_RUST_SOURCES),$(RUST_SOURCES)) \
 PANIC_IMAGE_SOURCE = tools/panic.png
 PANIC_IMAGE_DATA = $(BUILD)/panic_background.rgb
 PANIC_IMAGE_OBJECT = $(BUILD)/panic_background.o
-OBJECTS = $(C_OBJECTS) $(ASM_OBJECTS) $(RUST_LIBRARIES) $(PANIC_IMAGE_OBJECT)
+BOOT_SPLASH_DATA = $(BUILD)/bootsplash.rgb
+BOOT_SPLASH_OBJECT = $(BUILD)/bootsplash.o
+OBJECTS = $(C_OBJECTS) $(ASM_OBJECTS) $(RUST_LIBRARIES) \
+	$(PANIC_IMAGE_OBJECT) $(BOOT_SPLASH_OBJECT)
 MODULE_INSTALL_DIR = $(ROOT)/system/lib/modules/$(KERNEL_VERSION)
 RADEONHD_MODULE_BUILD = $(BUILD)/modules/radeonhd.ko
 INTEL_HD2000_MODULE_BUILD = $(BUILD)/modules/intel_hd2000.ko
@@ -87,7 +90,7 @@ KERNEL_CONFIG_SIGNATURE_FILE = $(BUILD)/kernel-config.signature
 CONFIG_SIGNATURE = $(shell sed '/^[[:space:]]*DRIVER_ENABLE_/d' config.cfg | cksum) MM_IMPLEMENTATION=$(MM_IMPLEMENTATION)
 ACTIVE_CONFIG_SIGNATURE = $(shell cat $(KERNEL_CONFIG_SIGNATURE_FILE) 2>/dev/null)
 
-.PHONY: all kernel modules module-signing-key libc graphics-libs libx doom rootfs iso run run-debug run-disk cfg clean clr help test-block test-ext2 test-gpt test-fat32 test-installer test-rtl810x test-ar5007eg test-libx test-auth
+.PHONY: all kernel modules module-signing-key libc graphics-libs libx doom rootfs iso run run-debug run-disk cfg clean clr help test-block test-ext2 test-gpt test-fat32 test-installer test-rtl810x test-ar5007eg test-libx test-auth test-mouse test-acpi-s5
 .PHONY: FORCE_CONFIG_SIGNATURE
 
 HOST_CC ?= gcc
@@ -114,6 +117,17 @@ $(PANIC_IMAGE_OBJECT): $(PANIC_IMAGE_DATA)
 		--rename-section .data=.rodata.panic_background,alloc,load,readonly,data,contents \
 		--redefine-sym _binary_build_panic_background_rgb_start=panic_background_start \
 		--redefine-sym _binary_build_panic_background_rgb_end=panic_background_end \
+		$< $@
+
+$(BOOT_SPLASH_DATA): $(BOOT_SPLASH_SOURCE) tools/panic_png_to_rgb.py
+	mkdir -p $(dir $@)
+	$(PYTHON) tools/panic_png_to_rgb.py $(BOOT_SPLASH_SOURCE) $@
+
+$(BOOT_SPLASH_OBJECT): $(BOOT_SPLASH_DATA)
+	$(OBJCOPY) -I binary -O elf64-x86-64 -B i386:x86-64 \
+		--rename-section .data=.rodata.boot_splash,alloc,load,readonly,data,contents \
+		--redefine-sym _binary_build_bootsplash_rgb_start=boot_splash_rgb_start \
+		--redefine-sym _binary_build_bootsplash_rgb_end=boot_splash_rgb_end \
 		$< $@
 
 # Build optional GPU probe implementations as relocatable ELF modules.
@@ -344,7 +358,10 @@ endif
 
 doom: $(USER_DOOM)
 
-rootfs: kernel modules $(SYSTEM2_TERMINAL) $(SYSTEM2_SH) $(SYSTEM2_INIT) \
+rootfs: kernel modules $(BOOT_SPLASH_SOURCE) \
+	$(SYSTEM2_TERMINAL) $(SYSTEM2_FILES) \
+	$(SYSTEM2_SH) $(SYSTEM2_DESKTOP) \
+	$(SYSTEM2_INIT) \
 	$(SYSTEM2_COMMANDS) $(SYSTEM2_KILO) $(SYSTEM2_VCC) $(SYSTEM2_DOOM) \
 	$(SYSTEM2_ADMIN_COMMANDS) $(SYSTEM2_SETUP) $(SYSTEM_LIBC) graphics-libs libx
 	mkdir -p $(SYSTEM2_ROOT)/boot/limine \
@@ -412,6 +429,22 @@ test-installer:
 	$(BUILD)/tests/installer_test
 	$(BUILD)/tests/installer_test efi
 
+test-mouse:
+	mkdir -p $(BUILD)/tests
+	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror \
+		-I Include -ffunction-sections -fdata-sections \
+		tests/mouse_packet_test.c Drivers/Mouse/mouse.c \
+		-Wl,--gc-sections -o $(BUILD)/tests/mouse_packet_test
+	$(BUILD)/tests/mouse_packet_test
+
+test-acpi-s5:
+	mkdir -p $(BUILD)/tests
+	$(HOST_CC) -std=gnu11 -O2 -Wall -Wextra -Werror \
+		-I Include -ffunction-sections -fdata-sections \
+		tests/acpi_s5_test.c -Wl,--gc-sections \
+		-o $(BUILD)/tests/acpi_s5_test
+	$(BUILD)/tests/acpi_s5_test
+
 test-rtl810x:
 	mkdir -p $(BUILD)/tests
 	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror \
@@ -449,7 +482,8 @@ test-libx: libx
 	$(BUILD)/tests/libx_runtime_test
 
 # Build bootable ISO
-iso: rootfs kernel modules $(USER_ELF) $(USER_TERMINAL) $(USER_SH) \
+iso: rootfs kernel modules $(USER_ELF) $(USER_TERMINAL) $(USER_FILES) $(USER_SH) \
+	$(USER_DESKTOP) \
 	$(USER_SYSTEMD) \
 	$(USER_COMMANDS) $(USER_ADMIN_COMMANDS) $(USER_KILO) $(USER_VCC) \
 	$(USER_DOOM) $(SYSTEM_LIBC) graphics-libs libx
@@ -466,6 +500,7 @@ iso: rootfs kernel modules $(USER_ELF) $(USER_TERMINAL) $(USER_SH) \
 
 	cp $(LIMINE)/limine.conf $(ISO_ROOT)/boot/limine/
 	cp $(LIMINE)/versitile-wallpaper.png $(ISO_ROOT)/boot/limine/
+	cp $(BOOT_SPLASH_SOURCE) $(ISO_ROOT)/boot/limine/bootsplash.png
 	cp -a $(ROOT)/system/. $(ISO_ROOT)/
 	mkdir -p $(ISO_ROOT)/system
 	mv $(ISO_ROOT)/install $(ISO_ROOT)/system/install
@@ -473,6 +508,8 @@ iso: rootfs kernel modules $(USER_ELF) $(USER_TERMINAL) $(USER_SH) \
 	mkdir -p $(ISO_ROOT)/bin
 	cp $(USER_ELF) $(ISO_ROOT)/bin/elf_test
 	cp $(USER_TERMINAL) $(ISO_ROOT)/bin/terminal
+	cp $(USER_FILES) $(ISO_ROOT)/bin/files
+	cp $(USER_DESKTOP) $(ISO_ROOT)/bin/desktop
 	cp $(USER_KILO) $(ISO_ROOT)/bin/kilo
 	cp $(USER_VCC) $(ISO_ROOT)/bin/vcc
 	cp $(USER_DOOM) $(ISO_ROOT)/bin/doom
@@ -537,7 +574,21 @@ $(USER_TERMINAL): $(USER_TERMINAL_SOURCE) $(USER_TERMINAL_HEADERS) \
 		-L$(BUILD)/libc \
 		-L$(ROOT)/system/lib $(USER_TERMINAL_LIBS)
 
+$(USER_FILES): $(USER_FILES_SOURCE) $(USER_TERMINAL_HEADERS) \
+	$(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS)
+	mkdir -p $(SYSTEM_BIN)
+	$(CC) $(USER_CFLAGS) \
+		-o $@ $(USER_CRT0) $< \
+		-L$(BUILD)/libc -L$(ROOT)/system/lib $(USER_TERMINAL_LIBS)
+
 $(USER_SH): $(USER_SH_SOURCE) $(USER_COMMAND_HEADERS) \
+	$(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS)
+	mkdir -p $(SYSTEM_BIN)
+	$(CC) $(USER_CFLAGS) \
+		-o $@ $(USER_CRT0) $< \
+		-L$(BUILD)/libc -L$(ROOT)/system/lib $(USER_TERMINAL_LIBS)
+
+$(USER_DESKTOP): $(USER_DESKTOP_SOURCE) $(USER_TERMINAL_HEADERS) \
 	$(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS)
 	mkdir -p $(SYSTEM_BIN)
 	$(CC) $(USER_CFLAGS) \
@@ -586,12 +637,20 @@ $(USER_SYSTEMD): $(USER_SYSTEMD_SOURCE) $(USER_SYSTEMD_HEADERS) \
 		-L$(BUILD)/libc \
 		-L$(ROOT)/system/lib $(USER_SYSTEMD_LIBS)
 
-$(SYSTEM2_TERMINAL): $(SYSTEM2_ROOT)/src/terminal.c \
+$(SYSTEM2_TERMINAL): $(SYSTEM2_TERMINAL_SOURCE) \
 	$(USER_TERMINAL_HEADERS) $(SYSTEM2_AUTH_SOURCE) $(SYSTEM2_AUTH_HEADER) \
 	$(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS)
 	mkdir -p $(SYSTEM2_BIN)
 	$(CC) $(USER_CFLAGS) \
 		-o $@ $(USER_CRT0) $< $(SYSTEM2_AUTH_SOURCE) \
+		-L$(BUILD)/libc -L$(ROOT)/system/lib $(USER_TERMINAL_LIBS)
+
+$(SYSTEM2_FILES): $(SYSTEM2_FILES_SOURCE) $(USER_FILES_SOURCE) \
+	$(USER_TERMINAL_HEADERS) \
+	$(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS)
+	mkdir -p $(SYSTEM2_BIN)
+	$(CC) $(USER_CFLAGS) \
+		-o $@ $(USER_CRT0) $< \
 		-L$(BUILD)/libc -L$(ROOT)/system/lib $(USER_TERMINAL_LIBS)
 
 $(SYSTEM2_SH): $(SYSTEM2_ROOT)/src/sh.c \
@@ -601,11 +660,20 @@ $(SYSTEM2_SH): $(SYSTEM2_ROOT)/src/sh.c \
 		-o $@ $(USER_CRT0) $< \
 		-L$(BUILD)/libc -L$(ROOT)/system/lib $(USER_TERMINAL_LIBS)
 
+$(SYSTEM2_DESKTOP): $(SYSTEM2_DESKTOP_SOURCE) $(USER_TERMINAL_HEADERS) \
+	$(SYSTEM2_AUTH_SOURCE) $(SYSTEM2_AUTH_HEADER) \
+	$(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS)
+	mkdir -p $(SYSTEM2_BIN)
+	$(CC) $(USER_CFLAGS) \
+		-o $@ $(USER_CRT0) $< $(SYSTEM2_AUTH_SOURCE) \
+		-L$(BUILD)/libc -L$(ROOT)/system/lib $(USER_TERMINAL_LIBS)
+
 $(SYSTEM2_INIT): $(SYSTEM2_ROOT)/src/systemd/systemd.c \
+	$(SYSTEM2_AUTH_SOURCE) $(SYSTEM2_AUTH_HEADER) \
 	$(USER_SYSTEMD_HEADERS) $(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS)
 	mkdir -p $(dir $@)
 	$(CC) $(USER_CFLAGS) \
-		-o $@ $(USER_CRT0) $< \
+		-o $@ $(USER_CRT0) $< $(SYSTEM2_AUTH_SOURCE) \
 		-L$(BUILD)/libc -L$(ROOT)/system/lib $(USER_SYSTEMD_LIBS)
 
 $(SYSTEM2_COMMANDS): $(SYSTEM2_BIN)/%: $(SYSTEM2_COMMAND_SOURCE_DIR)/%.c \
@@ -689,9 +757,7 @@ run: iso
 		-cdrom $(ISO) \
 		-netdev user,id=net0 \
 		-device e1000,netdev=net0 \
-		-boot d \
-		-no-reboot \
-		-no-shutdown
+		-boot d 
 
 # QEMU with debug logs and graphical display
 run-debug: iso
@@ -717,6 +783,7 @@ run-disk: iso
 		-m 1G \
 		-cdrom $(ISO) \
 		-drive file=disk.img,format=raw,if=ide,snapshot=off \
+		-drive file=disk2.img,format=raw,if=ide,snapshot=off \
 		-netdev user,id=net0 \
 		-device e1000,netdev=net0 \
 		-boot order=d \

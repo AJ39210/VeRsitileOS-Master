@@ -842,6 +842,179 @@ static bool recover_account_file(
     return true;
 }
 
+static bool passwd_entry_already_written(
+    const char *path,
+    const char *name,
+    uint32_t uid,
+    uint32_t gid,
+    const char *home,
+    const char *shell,
+    bool *duplicate
+)
+{
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return false;
+    *duplicate = false;
+    char line[AUTH_LINE_SIZE];
+    bool valid = true;
+    while (fgets(line, sizeof(line), file))
+    {
+        char *fields[5];
+        uint32_t existing_uid;
+        uint32_t existing_gid;
+        if (split_fields(line, fields, 5) != 5 ||
+            !parse_u32(fields[1], &existing_uid) ||
+            !parse_u32(fields[2], &existing_gid))
+        {
+            valid = false;
+            break;
+        }
+        if (strcmp(fields[0], name) == 0 ||
+            existing_uid == uid)
+        {
+            if (strcmp(fields[0], name) != 0 ||
+                existing_uid != uid || existing_gid != gid ||
+                strcmp(fields[3], home) != 0 ||
+                strcmp(fields[4], shell) != 0)
+            {
+                valid = false;
+                break;
+            }
+            *duplicate = true;
+        }
+    }
+    if (ferror(file))
+        valid = false;
+    if (fclose(file) != 0)
+        valid = false;
+    return valid;
+}
+
+static bool migrate_legacy_passwd(void)
+{
+    static const char path[] = "/etc/passwd";
+    static const char temporary_path[] = "/etc/passwd.new";
+    static const char backup_path[] = "/etc/passwd.old";
+    FILE *source = fopen(path, "rb");
+    if (!source)
+        return errno == ENOENT;
+    FILE *temporary = fopen(temporary_path, "wb");
+    if (!temporary)
+    {
+        (void)fclose(source);
+        return false;
+    }
+
+    char line[AUTH_LINE_SIZE];
+    bool success = true;
+    bool migrated = false;
+    while (fgets(line, sizeof(line), source))
+    {
+        if (!line[0])
+        {
+            int byte;
+            while ((byte = fgetc(source)) != EOF)
+            {
+                if (byte)
+                    success = false;
+            }
+            if (ferror(source))
+                success = false;
+            break;
+        }
+        size_t length = strlen(line);
+        if (length == sizeof(line) - 1 &&
+            line[length - 1] != '\n' && !feof(source))
+        {
+            success = false;
+            break;
+        }
+
+        char parsed[AUTH_LINE_SIZE];
+        memcpy(parsed, line, length + 1);
+        char *fields[5];
+        size_t field_count = split_fields(parsed, fields, 5);
+        if (field_count == 5)
+        {
+            if (fwrite(line, 1, length, temporary) != length)
+                success = false;
+            if (success && (!length || line[length - 1] != '\n') &&
+                fwrite("\n", 1, 1, temporary) != 1)
+                success = false;
+        }
+        else if (field_count == 3)
+        {
+            uint32_t uid;
+            uint32_t gid;
+            char home[AUTH_HOME_MAX + 1];
+            int home_length;
+            if (!auth_valid_name(fields[0]) ||
+                !parse_u32(fields[1], &uid) ||
+                (!parse_u32(fields[2], &gid) &&
+                 !auth_group_id(fields[2], &gid)))
+            {
+                success = false;
+                break;
+            }
+            if (uid == 0)
+                home_length = snprintf(home, sizeof(home), "/root");
+            else
+                home_length = snprintf(
+                    home, sizeof(home), "/home/%s", fields[0]);
+            if (home_length <= 0 ||
+                (size_t)home_length >= sizeof(home))
+            {
+                success = false;
+                break;
+            }
+            bool duplicate;
+            if (fflush(temporary) != 0 ||
+                !passwd_entry_already_written(
+                    temporary_path,
+                    fields[0],
+                    uid,
+                    gid,
+                    home,
+                    "/bin/sh",
+                    &duplicate))
+            {
+                success = false;
+                break;
+            }
+            if (duplicate)
+                continue;
+            if (fprintf(
+                    temporary,
+                    "%s:%u:%u:%s:/bin/sh\n",
+                    fields[0],
+                    uid,
+                    gid,
+                    home) < 0)
+                success = false;
+            migrated = true;
+        }
+        else
+            success = false;
+
+        if (!success)
+            break;
+    }
+    if (ferror(source))
+        success = false;
+    if (fclose(source) != 0)
+        success = false;
+    if (fclose(temporary) != 0)
+        success = false;
+    if (!success || !migrated)
+    {
+        (void)os_unlink(temporary_path);
+        return success;
+    }
+    return commit_account_file(
+        path, temporary_path, backup_path, 0644);
+}
+
 bool auth_recover_databases(void)
 {
     if (os_geteuid() != 0)
@@ -849,9 +1022,14 @@ bool auth_recover_databases(void)
     return recover_account_file(
                "/etc/passwd", "/etc/passwd.new", "/etc/passwd.old") &&
         recover_account_file(
-               "/etc/shadow", "/etc/shadow.new", "/etc/shadow.old") &&
+            "/etc/shadow", "/etc/shadow.new", "/etc/shadow.old") &&
         recover_account_file(
-               "/etc/group", "/etc/group.new", "/etc/group.old");
+            "/etc/group", "/etc/group.new", "/etc/group.old");
+}
+
+bool auth_migrate_legacy_passwd(void)
+{
+    return os_geteuid() == 0 && migrate_legacy_passwd();
 }
 
 static bool rewrite_account_database(
