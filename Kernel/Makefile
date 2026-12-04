@@ -8,15 +8,10 @@ OBJCOPY ?= objcopy
 MODULE_SIGNING_KEY ?= $(HOME)/.config/versitileos/module-signing-key.pem
 MODULE_SIGNING_PUBLIC_KEY = security/cert/module_signing_public_key.bin
 MODULE_SIGNING_KEY_DEPENDENCY = $(wildcard $(MODULE_SIGNING_KEY))
-DOOM_GENERIC_ROOT = $(ROOT)/system/src/apps/doomgeneric
-DOOM_GENERIC_SYSTEM2_ROOT = $(SYSTEM2_ROOT)/src/apps/doomgeneric
+DOOM_GENERIC_ROOT = $(ROOT)/apps/VeRsitileOS_APPS/doom
 DOOM_GENERIC_SOURCES = $(wildcard $(DOOM_GENERIC_ROOT)/*.c) \
 	$(wildcard $(DOOM_GENERIC_ROOT)/*.h) \
 	$(DOOM_GENERIC_ROOT)/Makefile
-DOOM_GENERIC_SYSTEM2_SOURCES = \
-	$(wildcard $(DOOM_GENERIC_SYSTEM2_ROOT)/*.c) \
-	$(wildcard $(DOOM_GENERIC_SYSTEM2_ROOT)/*.h) \
-	$(DOOM_GENERIC_SYSTEM2_ROOT)/Makefile
 DOOM_GENERIC_BACKEND = doomgeneric_versitile.o doomgeneric_compat.o
 
 ENABLED_DRIVER_SOURCES = $(foreach source,$(DRIVER_SOURCES),$(if $(filter y,$(DRIVER_ENABLE_$(source))),$(source)))
@@ -576,20 +571,27 @@ $(USER_ELF): $(USER_ELF_SOURCE) $(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS) \
 		-L$(BUILD)/libc \
 		-L$(ROOT)/system/lib $(USER_ELF_LIBS)
 
-$(USER_TERMINAL): $(USER_TERMINAL_SOURCE) $(USER_TERMINAL_HEADERS) \
+$(USER_TERMINAL): $(USER_TERMINAL_SOURCE) \
+	$(ROOT)/apps/VeRsitileOS_APPS/terminal/Makefile \
+	$(USER_TERMINAL_HEADERS) \
 	$(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS)
-	mkdir -p $(SYSTEM_BIN)
-	$(CC) $(USER_CFLAGS) $(USER_TERMINAL_CFLAGS) \
-		-o $@ $(USER_CRT0) $< \
-		-L$(BUILD)/libc \
-		-L$(ROOT)/system/lib $(USER_TERMINAL_LIBS)
+	$(MAKE) -C $(ROOT)/apps/VeRsitileOS_APPS/terminal \
+		CC=$(CC) VARIANT=graphical OUTPUT=$(abspath $@) \
+		CRT0=$(abspath $(USER_CRT0)) \
+		CFLAGS='$(APP_USER_CFLAGS) $(USER_TERMINAL_CFLAGS)' \
+		LIBS='-L$(abspath $(BUILD)/libc) \
+		-L$(abspath $(ROOT)/system/lib) $(USER_TERMINAL_LIBS)'
 
-$(USER_FILES): $(USER_FILES_SOURCE) $(USER_TERMINAL_HEADERS) \
+$(USER_FILES): $(USER_FILES_SOURCE) \
+	$(ROOT)/apps/VeRsitileOS_APPS/files/Makefile \
+	$(USER_TERMINAL_HEADERS) \
 	$(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS)
-	mkdir -p $(SYSTEM_BIN)
-	$(CC) $(USER_CFLAGS) \
-		-o $@ $(USER_CRT0) $< \
-		-L$(BUILD)/libc -L$(ROOT)/system/lib $(USER_TERMINAL_LIBS)
+	$(MAKE) -C $(ROOT)/apps/VeRsitileOS_APPS/files \
+		CC=$(CC) OUTPUT=$(abspath $@) \
+		CRT0=$(abspath $(USER_CRT0)) \
+		CFLAGS='$(APP_USER_CFLAGS)' \
+		LIBS='-L$(abspath $(BUILD)/libc) \
+		-L$(abspath $(ROOT)/system/lib) $(USER_TERMINAL_LIBS)'
 
 $(USER_SH): $(USER_SH_SOURCE) $(USER_COMMAND_HEADERS) \
 	$(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS)
@@ -636,6 +638,8 @@ $(USER_DOOM): $(DOOM_GENERIC_SOURCES) $(USER_CRT0) \
 		OUTPUT=$(abspath $@) \
 		CRT0=$(abspath $(USER_CRT0)) \
 		DOOMGENERIC_BACKEND='$(DOOM_GENERIC_BACKEND)' \
+		CPPFLAGS='-I $(abspath $(LIBC_INCLUDE)) \
+		-I $(abspath $(ROOT)/system/include)' \
 		CFLAGS='$(USER_CFLAGS) -DNORMALUNIX -DLINUX -D_DEFAULT_SOURCE \
 		-DVERSITILEOS -DFEATURE_SOUND -I $(abspath $(LIBC_INCLUDE)) \
 		-I $(abspath $(ROOT)/system/include) \
@@ -667,20 +671,27 @@ $(USER_SYSTEMD): $(USER_SYSTEMD_SOURCE) $(USER_SYSTEMD_HEADERS) \
 		-L$(ROOT)/system/lib $(USER_SYSTEMD_LIBS)
 
 $(SYSTEM2_TERMINAL): $(SYSTEM2_TERMINAL_SOURCE) \
-	$(USER_TERMINAL_HEADERS) $(SYSTEM2_AUTH_SOURCE) $(SYSTEM2_AUTH_HEADER) \
+	$(ROOT)/apps/VeRsitileOS_APPS/terminal/Makefile \
+	$(USER_TERMINAL_HEADERS) $(SYSTEM2_TERMINAL_AUTH_SOURCE) \
+	$(SYSTEM2_TERMINAL_AUTH_HEADER) \
 	$(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS)
-	mkdir -p $(SYSTEM2_BIN)
-	$(CC) $(USER_CFLAGS) \
-		-o $@ $(USER_CRT0) $< $(SYSTEM2_AUTH_SOURCE) \
-		-L$(BUILD)/libc -L$(ROOT)/system/lib $(USER_TERMINAL_LIBS)
+	$(MAKE) -C $(ROOT)/apps/VeRsitileOS_APPS/terminal \
+		CC=$(CC) VARIANT=login OUTPUT=$(abspath $@) \
+		CRT0=$(abspath $(USER_CRT0)) \
+		CFLAGS='$(APP_USER_CFLAGS)' \
+		LIBS='-L$(abspath $(BUILD)/libc) \
+		-L$(abspath $(ROOT)/system/lib) $(USER_TERMINAL_LIBS)'
 
-$(SYSTEM2_FILES): $(SYSTEM2_FILES_SOURCE) $(USER_FILES_SOURCE) \
+$(SYSTEM2_FILES): $(SYSTEM2_FILES_SOURCE) \
+	$(ROOT)/apps/VeRsitileOS_APPS/files/Makefile \
 	$(USER_TERMINAL_HEADERS) \
 	$(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS)
-	mkdir -p $(SYSTEM2_BIN)
-	$(CC) $(USER_CFLAGS) \
-		-o $@ $(USER_CRT0) $< \
-		-L$(BUILD)/libc -L$(ROOT)/system/lib $(USER_TERMINAL_LIBS)
+	$(MAKE) -C $(ROOT)/apps/VeRsitileOS_APPS/files \
+		CC=$(CC) OUTPUT=$(abspath $@) \
+		CRT0=$(abspath $(USER_CRT0)) \
+		CFLAGS='$(APP_USER_CFLAGS)' \
+		LIBS='-L$(abspath $(BUILD)/libc) \
+		-L$(abspath $(ROOT)/system/lib) $(USER_TERMINAL_LIBS)'
 
 $(SYSTEM2_SH): $(SYSTEM2_ROOT)/src/sh.c \
 	$(SYSTEM2_COMMAND_HEADERS) $(USER_CRT0) $(LIBC_SHARED) $(LIBC_HEADERS)
@@ -730,19 +741,21 @@ $(SYSTEM2_VCC): $(USER_VCC_SOURCE) $(USER_VCC_HEADERS) \
 		-L$(BUILD)/libc -L$(ROOT)/system/lib $(USER_COMMAND_LIBS)
 
 ifneq ($(strip $(DOOM_GENERIC_SOURCE_TREE_AVAILABLE)),)
-$(SYSTEM2_DOOM): $(DOOM_GENERIC_SYSTEM2_SOURCES) $(USER_CRT0) \
+$(SYSTEM2_DOOM): $(DOOM_GENERIC_SOURCES) $(USER_CRT0) \
 	$(LIBC_SHARED) $(LIBC_HEADERS)
-	$(MAKE) -C $(DOOM_GENERIC_SYSTEM2_ROOT) -f Makefile \
+	$(MAKE) -C $(DOOM_GENERIC_ROOT) -f Makefile \
 		CC=$(CC) \
 		OBJDIR=$(abspath $(BUILD)/user/doomgeneric-system2) \
 		OUTPUT=$(abspath $@) \
 		CRT0=$(abspath $(USER_CRT0)) \
 		DOOMGENERIC_BACKEND='$(DOOM_GENERIC_BACKEND)' \
+		CPPFLAGS='-I $(abspath $(LIBC_INCLUDE)) \
+		-I $(abspath $(ROOT)/system/include)' \
 		CFLAGS='$(USER_CFLAGS) -DNORMALUNIX -DLINUX -D_DEFAULT_SOURCE \
 		-DVERSITILEOS -DFEATURE_SOUND -I $(abspath $(LIBC_INCLUDE)) \
 		-I $(abspath $(ROOT)/system/include) \
-		-I $(abspath $(DOOM_GENERIC_SYSTEM2_ROOT)) \
-		-include $(abspath $(DOOM_GENERIC_SYSTEM2_ROOT)/doomgeneric_compat.h)' \
+		-I $(abspath $(DOOM_GENERIC_ROOT)) \
+		-include $(abspath $(DOOM_GENERIC_ROOT)/doomgeneric_compat.h)' \
 		LIBS='-L$(abspath $(BUILD)/libc) \
 		-L$(abspath $(ROOT)/system/lib) -lc'
 else ifneq ($(strip $(DOOM_SOURCE_TREE_AVAILABLE)),)

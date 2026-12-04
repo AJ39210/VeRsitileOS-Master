@@ -37,6 +37,9 @@ Release/
 /Kernel/log.txt
 /Kernel/build/
 /build/
+apps/*/build/
+apps/Linux/Desktop_Wraper/build/
+apps/VeRsitileOS_APPS/*/build/
 /out/
 /dist/
 /iso_root/
@@ -45,5 +48,3 @@ Release/
 /Kernel/disk.img
 /Kernel/disk2.img
 /system/install/rootfs.tar
-system/src/apps/doomgeneric/doomgeneric.map
-system2/src/apps/doomgeneric/doomgeneric.map
